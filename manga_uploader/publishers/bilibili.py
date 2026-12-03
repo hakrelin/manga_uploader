@@ -1080,18 +1080,33 @@ class BilibiliPublisher(BasePublisher):
         return text
 
     def _upload_dynamic_image(self, page, category: str) -> dict:
+        # 动态图床上传要**在 query 里**带 csrf：只放 multipart 表单里会回
+        # code=-111「CSRF 校验失败」（2026-12 实测；专栏/文集那类表单接口仍用表单 csrf）
+        url = f"{DYNAMIC_UPLOAD_IMAGE_URL}?csrf={quote(self.csrf)}"
         with open(page.path, "rb") as fh:
             data = {
                 "file_up": (page.path.name, fh, "application/octet-stream"),
                 "category": category,
                 "biz": "new_dyn",
-                "csrf": self.csrf,
             }
-            resp = self.http.post(DYNAMIC_UPLOAD_IMAGE_URL, files=data)
+            resp = self.http.post(
+                url,
+                files=data,
+                headers={"Referer": "https://t.bilibili.com/", "Origin": "https://t.bilibili.com"},
+            )
         payload = resp.json()
         if payload.get("code") != 0:
             self.http._dump(resp, tag="bilibili-upload")
-            raise PublisherError(f"B站 图片上传失败：{payload.get('message') or payload}")
+            code = payload.get("code")
+            hint = {
+                -101: "账号未登录，Cookie 可能过期",
+                -111: "CSRF 校验失败，请刷新 bili_jct（或换用整段 Cookie 重新粘贴）",
+                -352: "风控校验失败，稍后重试或先手动发一条动态",
+            }.get(code, "")
+            raise PublisherError(
+                f"B站 图片上传失败（code={code}）：{payload.get('message') or payload}"
+                + ("。" + hint if hint else "")
+            )
         info = payload.get("data") or {}
         if not info.get("image_url"):
             raise PublisherError(f"B站 上传响应缺少 image_url：{payload}")

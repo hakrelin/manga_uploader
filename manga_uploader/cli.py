@@ -43,6 +43,22 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     scaffold.add_argument("path", help="要创建的漫画目录")
     scaffold.add_argument("--no-demo-images", action="store_true", help="不生成占位图片")
 
+    single = sub.add_parser("single", help="单图速发：一张图 + 链接 + 署名，发到贴吧/B站/小黑盒")
+    single.add_argument("image", help="图片路径")
+    single.add_argument("--url", default="", help="来源链接（原帖地址）")
+    single.add_argument("--title", default="", help="标题（默认：汉化单图）")
+    single.add_argument("--author", default="", help="作者")
+    single.add_argument("--translator", default="", help="翻译")
+    single.add_argument("--typesetter", default="", help="嵌字")
+    single.add_argument("--proofreader", default="", help="校对（可选）")
+    single.add_argument("--note", default="", help="补充说明（可选）")
+    single.add_argument("--caption", default="", help="整段正文（给了就忽略上面的自动拼装）")
+    single.add_argument(
+        "--platform", default="tieba,bilibili,xiaoheihe",
+        help="发到哪些平台，逗号分隔（默认三个都发）",
+    )
+    single.add_argument("--dry-run", action="store_true", help="只打印文案与平台，不发布")
+
     login = sub.add_parser(
         "login", help="打开浏览器登录，自动把 Cookie 保存进 config.yaml"
     )
@@ -174,6 +190,60 @@ def _cmd_login(args: argparse.Namespace, cfg_path: str | None) -> int:
     return 0
 
 
+def _cmd_single(args: argparse.Namespace, cfg_path: str | None) -> int:
+    """单图速发（命令行版）：与网页「单图速发」同一套逻辑。"""
+    import time
+    from pathlib import Path
+
+    from .single import SINGLE_LABELS, SINGLE_PLATFORMS, SinglePost, publish_single
+
+    image = Path(args.image)
+    if not image.is_file():
+        print(f"图片不存在：{image}", file=sys.stderr)
+        return 2
+    app = load_config(cfg_path)
+    keys = [p.strip() for p in str(args.platform or "").split(",") if p.strip()]
+    bad = [k for k in keys if k not in SINGLE_PLATFORMS]
+    if bad:
+        print(f"不支持的平台：{', '.join(bad)}（可选：{', '.join(SINGLE_PLATFORMS)}）", file=sys.stderr)
+        return 2
+    post = SinglePost(
+        image=image,
+        url=args.url,
+        author=args.author,
+        translator=args.translator,
+        typesetter=args.typesetter,
+        proofreader=args.proofreader,
+        title=args.title,
+        caption=args.caption,
+        note=args.note,
+    )
+    caption = post.build_caption()
+    print("【单图速发】")
+    print(f"  图片：{image}")
+    print(f"  平台：{', '.join(SINGLE_LABELS.get(k, k) for k in keys)}")
+    print(f"  标题：{post.build_title()}")
+    print("  正文：")
+    for line in (caption or "（空）").splitlines() or ["（空）"]:
+        print(f"    {line}")
+    if args.dry_run:
+        print("（dry-run：没有发布）")
+        return 0
+    workdir = Path(cfg_path or "config.yaml").resolve().parent / "output" / "single" / time.strftime("%Y%m%d-%H%M%S")
+    workdir.mkdir(parents=True, exist_ok=True)
+
+    def on_progress(key: str, msg: str) -> None:
+        print(f"  [{key}] {msg}", flush=True)
+
+    results = publish_single(app, post, keys, workdir=workdir, progress=on_progress)
+    print("\n【发布结果】")
+    for r in results:
+        mark = "✓" if r.status == "ok" else "✗"
+        print(f"  {mark} {SINGLE_LABELS.get(r.platform, r.platform)}：{r.message or r.status}"
+              + (f" {r.url}" if r.url else ""))
+    return 0 if all(r.status == "ok" for r in results) else 1
+
+
 def main(argv: list[str] | None = None) -> int:
     ensure_utf8()
     args = _parse_args(argv)
@@ -203,6 +273,8 @@ def main(argv: list[str] | None = None) -> int:
         return _cmd_publish(args, args.config)
     if args.command == "scaffold":
         return _cmd_scaffold(args)
+    if args.command == "single":
+        return _cmd_single(args, args.config)
     if args.command == "login":
         return _cmd_login(args, args.config)
     return 1

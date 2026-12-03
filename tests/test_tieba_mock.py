@@ -320,7 +320,8 @@ class TestTiebaPublisherMock(unittest.TestCase):
         self.assertIsNotNone(sign_match, "上传 multipart 应携带 32 位 hex sign")
 
         first = parse_qs(threads[0]["body"].decode("utf-8"))
-        self.assertEqual(first["kw"][0], "漫画吧")
+        # kw 必须是贴吧内部吧名（不带结尾「吧」），否则服务端回 230274
+        self.assertEqual(first["kw"][0], "漫画")
         # 标题按新规则自动生成，不再追加旧式 title_suffix
         self.assertEqual(first["title"][0], "测试漫画 第01话")
         self.assertIn("贴吧简介", first["content"][0])
@@ -462,10 +463,10 @@ class TestTiebaPublisherMock(unittest.TestCase):
         self.assertEqual(len(threads), 2)
         self.assertEqual(len(replies), 2)
         self.assertEqual(
-            parse_qs(threads[0]["body"].decode("utf-8"))["kw"][0], "漫画吧"
+            parse_qs(threads[0]["body"].decode("utf-8"))["kw"][0], "漫画"
         )
         self.assertEqual(
-            parse_qs(threads[1]["body"].decode("utf-8"))["kw"][0], "东方吧"
+            parse_qs(threads[1]["body"].decode("utf-8"))["kw"][0], "东方"
         )
         self.assertIn("needImage", parse_qs(threads[1]["body"].decode("utf-8"))["ext"][0])
 
@@ -480,7 +481,7 @@ class TestTiebaPublisherMock(unittest.TestCase):
         result = publisher.publish(_make_chapter(Path(self.tmp.name)))
         self.assertEqual(result.status, "partial", result.message)
         self.assertEqual(result.details["urls"], ["https://tieba.baidu.com/p/123"])
-        self.assertIn("东方吧", result.message)
+        self.assertIn("东方", result.message)
         threads = [r for r in _Handler.log if "thread/add" in r["path"]]
         replies = [r for r in _Handler.log if "post/add" in r["path"]]
         uploads = [r for r in _Handler.log if "uploadPicture_pc" in r["path"]]

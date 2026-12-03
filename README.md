@@ -110,6 +110,39 @@ python update.py --url https://ghfast.top/https://github.com/hakrelin/manga_uplo
 
 ## 快速开始
 
+### 单图速发（一张图 + 链接 + 署名，一键发三个平台）
+
+发单张汉化图 / 转载图，不用建漫画目录：打开 `http://127.0.0.1:8971/single.html`
+（工作台右上角「🖼 单图速发」按钮也能进），拖进图片、贴来源链接、填作者/翻译/嵌字，
+勾上贴吧 / B站动态 / 小黑盒，点「一键发布」。
+
+正文按这个格式自动拼（空的行自动省略，预览里可以直接改）：
+
+```
+https://x.com/oisiiidoo/status/2128165126734070000
+作者：𓆝
+翻译：Nonothird
+嵌字：hakre
+```
+
+- 链接里的分享参数（`?s=19&a=…`）会自动去掉；
+- 标题默认「汉化单图」，贴吧 80 字 / B站 60 字 / 小黑盒 30 字自动截断；
+- B站强制走**图文动态**（`publish_mode=dynamic`，不发专栏），小黑盒强制走**图文**
+  （`image_text`），贴吧按你配好的吧名发主题帖（首楼=正文+图）；
+- 图片格式/大小不合适的会自动转 jpg（复用整本发布那套压缩管线）；
+- 小黑盒正文按**纯文本块**提交（`type:"text"` + 换行符），换行会正常保留；
+  正文里的网址会被小黑盒脱敏成 `x。com/…`（去掉 `https://`、点号换成句号），
+  这是站方的外链策略，网页端手动发也一样；
+- B站动态的图片上传把 `csrf` 放在 URL 查询串里（只放表单会回 `-111 CSRF 校验失败`）；
+- 命令行走同一套逻辑：
+
+```bash
+python -m manga_uploader single 图.png \
+  --url "https://x.com/.../status/123" \
+  --author "𓆝" --translator "Nonothird" --typesetter "hakre" \
+  --platform tieba,bilibili,xiaoheihe --dry-run   # 去掉 --dry-run 才真发
+```
+
 ### 浏览器前端（推荐）
 
 一键启动（首次运行会在项目目录创建 `.venv` 并从镜像安装依赖）：

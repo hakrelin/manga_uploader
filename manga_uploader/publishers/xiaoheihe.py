@@ -286,8 +286,10 @@ def _content_blocks(description: str, pages: list, *, article: bool) -> list[dic
     if article:
         body = text_html + "".join(f"<p>{_img_html(page)}</p>" for page in pages)
         blocks.append({"type": "html", "text": body or "<p></p>"})
-    elif text_html:
-        blocks.append({"type": "text", "text": text_html})
+    elif description.strip():
+        # 图文（image_text）的 text 块要**纯文本**：塞 HTML 的话服务端 strip 标签后
+        # 所有行会挤成一段（link/tree 里能看到 `<p>` 被吃掉、\n 也没了）。
+        blocks.append({"type": "text", "text": description})
     for page in pages:
         blocks.append(
             {

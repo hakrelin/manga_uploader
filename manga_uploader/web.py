@@ -714,7 +714,14 @@ class WebHandler(BaseHTTPRequestHandler):
             self._json(404, {"error": "not found"})
             return
         ctype = mimetypes.guess_type(target.name)[0] or "application/octet-stream"
-        body = target.read_bytes()
+        if target.suffix.lower() == ".html":
+            # 页面里的 __CSRF_TOKEN__ / __VERSION__ 占位符要替换掉（单图速发页也走这里）
+            html = target.read_text(encoding="utf-8")
+            html = html.replace("__CSRF_TOKEN__", self.server.csrf_token)
+            html = html.replace("__VERSION__", build_stamp())
+            body = html.encode("utf-8")
+        else:
+            body = target.read_bytes()
         self.send_response(200)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(body)))
@@ -757,6 +764,8 @@ class WebHandler(BaseHTTPRequestHandler):
             )
         elif path == "/api/config-profiles":
             self._api_config_profiles_get()
+        elif path == "/api/single":
+            self._api_single_state()
         elif path == "/api/events":
             self._handle_events(parse_qs(parsed.query))
         elif path == "/api/proxy/detect":
@@ -1135,6 +1144,8 @@ class WebHandler(BaseHTTPRequestHandler):
             self._api_config()
         elif path == "/api/config-profiles":
             self._api_config_profiles()
+        elif path == "/api/single":
+            self._api_single_publish()
         elif path == "/api/check":
             self._api_check()
         elif path == "/api/accounts":
@@ -1341,6 +1352,176 @@ class WebHandler(BaseHTTPRequestHandler):
             200,
             {"ok": True, "path": result.get("path"), "profile": profile},
         )
+
+    # ---------- 单图速发（贴吧 / B站动态 / 小黑盒） ----------
+
+    def _single_app(self):
+        """按磁盘 config.yaml 构建发布用的 AppConfig（单图速发不改页面状态）。"""
+        from .webui import build_app
+
+        payload, _ = _load_payload(self.server.state.config_path)
+        return build_app(payload), payload
+
+    def _api_single_state(self) -> None:
+        """单图速发：哪些平台可用 + 默认文案（前端据此置灰/预填）。"""
+        from .single import SINGLE_LABELS, SINGLE_PLATFORMS, platform_ready
+
+        try:
+            app, _ = self._single_app()
+        except Exception as exc:  # noqa: BLE001
+            self._json(200, {"ok": False, "error": f"读取配置失败：{exc}", "platforms": []})
+            return
+        rows = []
+        for key in SINGLE_PLATFORMS:
+            ok, reason = platform_ready(app, key)
+            cfg = app.platforms.get(key)
+            target = ""
+            if cfg is not None:
+                if key == "tieba":
+                    target = str(cfg.get("forum") or "")
+                elif key == "xiaoheihe":
+                    target = str(cfg.get("topic_ids") or "")
+                elif key == "bilibili":
+                    target = "图文动态"
+            rows.append(
+                {
+                    "key": key,
+                    "label": SINGLE_LABELS.get(key, key),
+                    "ok": ok,
+                    "reason": reason,
+                    "target": target,
+                }
+            )
+        self._json(200, {"ok": True, "platforms": rows})
+
+    def _api_single_publish(self) -> None:
+        """单图速发：multipart（payload + image）→ 依次发到勾选的平台。"""
+        from .single import (
+            SINGLE_PLATFORMS,
+            SinglePost,
+            platform_ready,
+            publish_single,
+        )
+
+        content_type = self.headers.get("Content-Type", "")
+        if "multipart/form-data" not in content_type:
+            self._json(400, {"error": "请用 multipart/form-data 提交（含图片）"})
+            return
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            length = 0
+        if length <= 0 or length > 512 * 1024 * 1024:
+            self._json(400, {"error": "请求体大小异常"})
+            return
+        boundary_match = re.search(r"boundary=(?:\"([^\"]+)\"|([^;]+))", content_type)
+        if not boundary_match:
+            self._json(400, {"error": "缺少 multipart boundary"})
+            return
+        boundary = boundary_match.group(1) or boundary_match.group(2)
+        try:
+            fields, files = _split_multipart(self.rfile.read(length), boundary)
+        except Exception as exc:  # noqa: BLE001
+            self._json(400, {"error": f"解析上传内容失败：{exc}"})
+            return
+        try:
+            data = json.loads(fields.get("payload") or "{}")
+        except ValueError:
+            self._json(400, {"error": "payload 不是合法 JSON"})
+            return
+        if not isinstance(data, dict):
+            self._json(400, {"error": "payload 格式不对"})
+            return
+        if not files:
+            self._json(400, {"error": "没有收到图片"})
+            return
+        filename, blob = files[0]
+        suffix = Path(str(filename or "")).suffix.lower()
+        if suffix not in (".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp"):
+            suffix = ".jpg"
+        platforms = [
+            str(p) for p in (data.get("platforms") or []) if str(p) in SINGLE_PLATFORMS
+        ]
+        if not platforms:
+            self._json(400, {"error": "请至少选择一个平台"})
+            return
+
+        stamp = time.strftime("%Y%m%d-%H%M%S")
+        workdir = Path(self._config_path()).parent / "output" / "single" / stamp
+        workdir.mkdir(parents=True, exist_ok=True)
+        image_path = workdir / f"image{suffix}"
+        image_path.write_bytes(blob)
+
+        post = SinglePost(
+            image=image_path,
+            url=str(data.get("url") or ""),
+            author=str(data.get("author") or ""),
+            translator=str(data.get("translator") or ""),
+            typesetter=str(data.get("typesetter") or ""),
+            proofreader=str(data.get("proofreader") or ""),
+            title=str(data.get("title") or ""),
+            caption=str(data.get("caption") or ""),
+            note=str(data.get("note") or ""),
+        )
+        state = self.server.state
+        with state.publish_lock:
+            if state.running:
+                self._json(409, {"error": "已有发布任务在运行，请等它结束"})
+                return
+            state.running = True
+        try:
+            app, _ = self._single_app()
+            ready = [k for k in platforms if platform_ready(app, k)[0]]
+            skipped = [
+                f"{k}：{platform_ready(app, k)[1]}" for k in platforms if k not in ready
+            ]
+            if not ready:
+                self._json(
+                    400,
+                    {
+                        "error": "勾选的平台都还没配置好：" + "；".join(skipped),
+                    },
+                )
+                return
+            for key in ready:
+                state.ring.append(
+                    "INFO", f"单图速发：开始发布到 {key}（{image_path.name}）"
+                )
+            results = publish_single(
+                app,
+                post,
+                ready,
+                workdir=workdir,
+                progress=lambda key, msg: state.ring.append("INFO", msg),
+            )
+        except Exception as exc:  # noqa: BLE001
+            state.ring.append("ERROR", f"单图速发失败：{exc}")
+            self._json(500, {"error": f"发布失败：{exc}"})
+            return
+        finally:
+            with state.publish_lock:
+                state.running = False
+
+        rows = []
+        for result in results:
+            rows.append(
+                {
+                    "platform": result.platform,
+                    "status": result.status,
+                    "url": result.url or "",
+                    "urls": list((result.details or {}).get("urls") or []),
+                    "message": result.message or "",
+                }
+            )
+            mark = "✓" if result.status == "ok" else "✗"
+            state.ring.append(
+                "INFO",
+                f"单图速发 {mark} {result.platform}：{result.message or result.status}"
+                + (f" {result.url}" if result.url else ""),
+            )
+        for note in skipped:
+            state.ring.append("WARN", f"单图速发跳过 {note}")
+        self._json(200, {"ok": True, "results": rows, "skipped": skipped})
 
     def _api_config_profiles_get(self) -> None:
         """列出配置预设（只含名称/时间，不含 Cookie 等敏感内容）。"""

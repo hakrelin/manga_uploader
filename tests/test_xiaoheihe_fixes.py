@@ -480,6 +480,22 @@ class XiaoheiheOverflowCommentTest(unittest.TestCase):
         self.assertEqual(proxies[-1], {"http": "http://sys-proxy:7890",
                                        "https": "http://sys-proxy:7890"})
 
+    def test_image_text_body_keeps_newlines(self):
+        """图文（image_text）的 text 块必须是纯文本：塞 HTML 会被 strip 成一行。"""
+        page = _Page("https://img.example/1.png", 40, 60)
+        blocks = X._content_blocks("链接\n\n作者：A\n翻译：B", [page], article=False)
+        self.assertEqual(blocks[0]["type"], "text")
+        self.assertIn("\n", blocks[0]["text"])
+        self.assertNotIn("<p>", blocks[0]["text"])
+        self.assertEqual(blocks[1]["type"], "img")
+
+    def test_article_body_still_uses_html(self):
+        page = _Page("https://img.example/1.png", 40, 60)
+        blocks = X._content_blocks("正文", [page], article=True)
+        self.assertEqual(blocks[0]["type"], "html")
+        self.assertIn("<p>正文</p>", blocks[0]["text"])
+        self.assertIn("<img", blocks[0]["text"])
+
     def test_rnd16_signature_is_attached_to_post(self):
         """发帖 URL 必须带 _rnd=16:…（缺了服务端回「缺失参数」，11-12 实测）。"""
         pub = self._plain_publisher()

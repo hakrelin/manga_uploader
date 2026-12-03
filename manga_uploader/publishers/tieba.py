@@ -111,10 +111,12 @@ def _fmt_error(code: object, message: str) -> str:
     code_str = str(code or "").strip()
     message = _repair_mojibake(message).strip()
     table = {
-        "230274": "该吧已被关闭或不存在，无法发帖",
+        "230274": "该吧已被关闭或不存在，无法发帖"
+        "（到「平台账号 → 贴吧」把无效的吧名去掉，或换一个能发的吧）",
         "230004": "未登录或登录状态失效，请更新 Cookie",
         "230265": "未登录或登录状态失效，请更新 Cookie",
-        "230308": "没有发帖权限（等级/会员/吧规限制或表单校验未通过）",
+        "230308": "没有发帖权限（等级/会员/吧规限制或表单校验未通过）"
+        "（先在该吧手动发一帖升等级，或换吧）",
         "230808": "每层楼插入的视频不能超过 1 个",
         "230809": "每层楼插入的图片不能超过 9 张，请调小 max_pages_per_post",
         "230814": "每层楼插入的表情不能超过 10 个",
@@ -243,12 +245,24 @@ class TiebaPublisher(BasePublisher):
             return ",".join(str(item) for item in value)
         return str(value or "").strip()
 
+    @staticmethod
+    def _normalize_forum(name: str) -> str:
+        """吧名规范化：去掉空白与结尾的「吧」。
+
+        `/c/c/thread/add_pc` 的 `kw` 必须是贴吧内部的吧名（主角组、东方），
+        写成「主角组吧」会被服务端当成不存在的吧，回 230274「该吧已被关闭或不存在」。
+        """
+        text = re.sub(r"\s+", "", str(name or ""))
+        if len(text) > 1 and text.endswith("吧"):
+            text = text[:-1]
+        return text
+
     def _forums(self, chapter: Chapter) -> list[str]:
         """解析目标吧列表：逗号/分号/换行分隔，去重、去空，保留配置顺序。"""
         text = self._forum_text(chapter)
         forums: list[str] = []
         for raw in re.split(r"[,，;；\r\n|]+", text):
-            name = raw.strip()
+            name = self._normalize_forum(raw)
             if not name:
                 continue
             if name not in forums:
@@ -757,6 +771,7 @@ class TiebaPublisher(BasePublisher):
             forums = self._forums(chapter)
             published: list[str] = []
             errors: list[str] = []
+            ok_forums: list[str] = []
             total_floors = 0
             total_uploads = len(pages) * len(forums)
             for forum_index, forum in enumerate(forums, 1):
@@ -776,6 +791,8 @@ class TiebaPublisher(BasePublisher):
                         total_uploads=total_uploads,
                     )
                     published.extend(urls)
+                    if urls and not inner_errors:
+                        ok_forums.append(forum)
                     total_floors += group_count
                     if inner_errors:
                         errors.append(f"{forum}：{'；'.join(inner_errors[:2])}")
@@ -799,15 +816,19 @@ class TiebaPublisher(BasePublisher):
                     details={"count": len(errors), "forums": forums},
                 )
             if errors:
+                ok_note = (
+                    f"（已成功：{'、'.join(ok_forums)}）" if ok_forums else ""
+                )
                 return PublishResult.partial(
                     self.key,
                     chapter,
                     url=published[0],
-                    message=f"部分吧发布失败：{errors[0]}",
+                    message=f"部分吧发布失败：{errors[0]}{ok_note}",
                     urls=published,
                     failed=len(errors),
                     pages=len(pages),
                     forums=forums,
+                    ok_forums=ok_forums,
                 )
             message = (
                 f"已发 1 帖共 {total_floors} 楼"
