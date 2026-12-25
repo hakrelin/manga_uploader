@@ -38,6 +38,8 @@ from .config import (
     REQUIRED_COOKIES,
     load_config,
 )
+from .history import diagnostics, inspect_chapters, previous, recent
+from .preflight import review
 from .models import Chapter
 from .runner import PLATFORM_CLASSES, Runner
 from .util import IMAGE_EXTS, get_logger, human_size, setup_logging
@@ -77,7 +79,7 @@ from .webui import (
     bilibili_qr_poll,
     update_platform_cookies,
 )
-from .remote_client import _json_request, schedule_job, validate_schedule_content
+from .remote_client import _json_request, retry_job, schedule_job, validate_schedule_content
 
 LOGGER_NAME = "manga_uploader"
 DEFAULT_PORT = 8970
@@ -98,12 +100,15 @@ class LogRing:
         self.seq = 0
         self.capacity = capacity
 
-    def append(self, level: str, msg: str, progress: Optional[dict] = None) -> int:
+    def append(self, level: str, msg: str, progress: Optional[dict] = None,
+               *, publish_issues: Optional[list] = None) -> int:
         with self.cond:
             self.seq += 1
             entry: dict[str, Any] = {"seq": self.seq, "level": level, "msg": msg}
             if isinstance(progress, dict) and progress:
                 entry["progress"] = progress
+            if publish_issues is not None:
+                entry["publish_issues"] = publish_issues
             self.entries.append(entry)
             if len(self.entries) > self.capacity:
                 self.entries = self.entries[-self.capacity:]
@@ -757,11 +762,33 @@ class WebHandler(BaseHTTPRequestHandler):
                     "version": build_stamp(),
                     "config": payload,
                     "cards": PLATFORM_CARDS,
+                    "advanced_defaults": {k: {field: val for field, val in settings.items()
+                                              if field in {"submit_attempts", "submit_retry_wait", "image_delay",
+                                                           "upload_sleep", "forum_interval", "publish_attempts",
+                                                           "zip_max_mb", "zip_split_uploads"}}
+                                          for k, settings in DEFAULT_SETTINGS.items()},
                     "platforms": list(PLATFORM_CLASSES),
                     "running": self.server.state.running,
                     "note": note,
                 },
             )
+        elif path in ("/api/history", "/api/diagnostics"):
+            if not self._check_csrf():
+                self._json(403, {"error": "请刷新页面后再试"})
+                return
+            app, _ = self._single_app()
+            jobs = recent(app.common.output_dir)
+            if path == "/api/history":
+                self._json(200, {"jobs": jobs})
+                return
+            body = diagnostics(build_stamp(), self.server.state.ring.tail(0)[0], jobs,
+                               [k for k, cfg in app.platforms.items() if cfg.enabled])
+            self.send_response(200)
+            self.send_header("Content-Type", "application/zip")
+            self.send_header("Content-Disposition", "attachment; filename=diagnostics.zip")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
         elif path == "/api/config-profiles":
             self._api_config_profiles_get()
         elif path == "/api/single":
@@ -944,6 +971,7 @@ class WebHandler(BaseHTTPRequestHandler):
         self._json(200, {"ok": True, "url": spec.url, "state": self._browser_login_snapshot()})
 
     def _api_browser_login_stop(self) -> None:
+        self._read_json()
         self.server.state.browser_login_stop = True
         self._browser_login_update(message="正在取消浏览器登录…")
         self._json(200, {"ok": True, "state": self._browser_login_snapshot()})
@@ -1144,8 +1172,10 @@ class WebHandler(BaseHTTPRequestHandler):
             self._api_config()
         elif path == "/api/config-profiles":
             self._api_config_profiles()
-        elif path == "/api/single":
-            self._api_single_publish()
+        elif path == "/api/retry-single":
+            self._api_retry_single()
+        elif path in ("/api/single", "/api/single-review"):
+            self._api_single_publish(review_only=path == "/api/single-review")
         elif path == "/api/check":
             self._api_check()
         elif path == "/api/accounts":
@@ -1154,6 +1184,8 @@ class WebHandler(BaseHTTPRequestHandler):
             self._api_plan()
         elif path == "/api/preview":
             self._api_preview()
+        elif path == "/api/preflight":
+            self._api_review()
         elif path == "/api/publish":
             self._api_publish()
         elif path == "/api/load":
@@ -1212,6 +1244,40 @@ class WebHandler(BaseHTTPRequestHandler):
             raise ValueError("缺少云端 token")
         return server, token
 
+    def _preflight_error(self, app: AppConfig, names: list[str], *, single=False, summary=None) -> Optional[dict]:
+        for name in names:
+            if name not in PLATFORM_CLASSES or name not in app.platforms:
+                raise ValueError(f"未知平台：{name}")
+            app.platforms[name].enabled = True
+        failures = Runner(app).preflight(names, summary=summary, single=single)
+        if not failures:
+            return None
+        return {"error": "发布前检查未通过，本次未发布。请修改账号或网络设置后再试。",
+                "preflight": [{"platform": r.platform, "message": r.message} for r in failures]}
+
+    def _api_review(self):
+        try:
+            data, files = self._read_publish_request()
+            folder = str(data.get("dir") or "").strip()
+            if not folder:
+                raise ValueError("请先加载漫画")
+            names = list(dict.fromkeys(data.get("platforms") or []))
+            only = data.get("chapters") or None
+            app = self._app_from(data)
+            checks = []
+            problem = self._preflight_error(app, names, summary=checks)
+            if problem:
+                self._json(409, problem)
+                return
+            chapters = load_chapters(folder, only_chapters=only)
+            report = review(app, names, chapters, checks, edits=data.get("edits"), uploads=files)
+            report["issues"] = validate_schedule_content(folder, names, only)
+            report["stale"] = _cookie_diff(data["config"], self._load_payload())
+            report["accounts"] = Runner(app).accounts(names)
+            self._json(200, report)
+        except Exception as exc:
+            self._json(400, {"error": str(exc)})
+
     def _api_remote_schedule(self) -> None:
         data = self._read_json()
         try:
@@ -1227,6 +1293,11 @@ class WebHandler(BaseHTTPRequestHandler):
             problems = validate_schedule_content(comic_dir, platforms, chapters)
             if problems:
                 raise ValueError("内容不完整，无法创建定时任务：" + "；".join(problems))
+            probe_app = build_app(data.get("config") or {})
+            problem = None if data.get("dry_run") else self._preflight_error(probe_app, platforms)
+            if problem:
+                self._json(409, problem)
+                return
             # 记下“这个任务会用哪个账号”：打包的是此刻页面里的 Cookie，
             # 之后再改账号也不会影响已排队的任务，所以要留个快照给用户核对。
             stale_note = _stale_account_warning(
@@ -1236,13 +1307,23 @@ class WebHandler(BaseHTTPRequestHandler):
                 self.server.state.ring.append("WARN", stale_note)
             account_snapshot: dict[str, str] = {}
             try:
-                probe_app = build_app(data.get("config") or {})
                 for name in platforms:  # 与云端执行时一致：任务点名的平台强制启用
                     if name in probe_app.platforms:
                         probe_app.platforms[name].enabled = True
                 account_snapshot = Runner(probe_app).accounts(platforms)
             except Exception as exc:
                 self.server.state.ring.append("WARN", f"云端定时任务账号探测失败：{exc}")
+            if data.get("accounts") and account_snapshot != data["accounts"]:
+                raise ValueError("定时任务账号与确认时不一致，请重新检查")
+            chapters_to_send = load_chapters(comic_dir, only_chapters=chapters)
+            report = review(probe_app, platforms, chapters_to_send, [])
+            if data.get("marker") and report["marker"] != data["marker"]:
+                raise ValueError("定时任务内容已经变化，请重新确认")
+            signatures = report["signatures"]
+            warnings = previous(recent(probe_app.common.output_dir), chapters_to_send, platforms, signatures)
+            if warnings and not data.get("allow_duplicate"):
+                self._json(409, {"error": "已有相同图片记录：" + "、".join(warnings[:8]), "duplicate": True})
+                return
             job = schedule_job(
                 server=server,
                 token=token,
@@ -1291,7 +1372,7 @@ class WebHandler(BaseHTTPRequestHandler):
             if action == "cancel":
                 result = _json_request(server, token, "POST", f"/api/jobs/{job_id}/cancel", timeout=60)
             elif action == "retry":
-                result = _json_request(server, token, "POST", f"/api/jobs/{job_id}/retry", timeout=60)
+                result = retry_job(server, token, job_id)
             elif action == "delete":
                 _json_request(server, token, "DELETE", f"/api/jobs/{job_id}", timeout=60)
                 self._json(200, {"ok": True})
@@ -1387,6 +1468,7 @@ class WebHandler(BaseHTTPRequestHandler):
                 {
                     "key": key,
                     "label": SINGLE_LABELS.get(key, key),
+                    "enabled": bool(cfg and cfg.enabled),
                     "ok": ok,
                     "reason": reason,
                     "target": target,
@@ -1394,12 +1476,57 @@ class WebHandler(BaseHTTPRequestHandler):
             )
         self._json(200, {"ok": True, "platforms": rows})
 
-    def _api_single_publish(self) -> None:
+    def _api_retry_single(self):
+        from .single import SINGLE_PLATFORMS, SinglePost, publish_single
+        state = self.server.state
+        data = self._read_json()
+        with state.publish_lock:
+            if state.running:
+                self._json(409, {"error": "已有任务正在运行"})
+                return
+            state.running = True
+        try:
+            app = self._app_from(data)
+            name = data.get("platform")
+            job = next((j for j in recent(app.common.output_dir)
+                        if j["id"] == data.get("id") and j.get("single")), None)
+            if not job or name not in SINGLE_PLATFORMS:
+                raise ValueError("未找到速发任务")
+            row = next((r for r in job["rows"] if r["platform"] == name), None)
+            if not row or row["status"] not in ("failed", "pending"):
+                raise ValueError("该项不允许自动重试")
+            folder = Path(job["source"]).resolve()
+            root = (self._config_path().parent / "output" / "single").resolve()
+            if folder.parent != root or not folder.is_dir():
+                raise ValueError("原始速发目录已移动或删除")
+            images = sorted(folder.glob("image-*"))
+            if not images or any(p.is_symlink() for p in images):
+                raise ValueError("速发原图不可用")
+            info = json.loads((folder / "post.json").read_text(encoding="utf-8"))
+            post = SinglePost(image=images[0], images=images, **info)
+            problem = self._preflight_error(app, [name], single=True)
+            if not problem:
+                results = publish_single(app, post, [name], workdir=folder, record=True,
+                                         expected_signature=row["signature"])
+        except FileExistsError as exc:
+            problem = {"error": str(exc) + " 请先检查最新的速发记录。"}
+        except Exception as exc:
+            problem = {"error": str(exc)}
+        finally:
+            with state.publish_lock:
+                state.running = False
+        if problem:
+            self._json(409, problem)
+        else:
+            self._json(200, {"ok": True, "status": results[0].status})
+
+    def _api_single_publish(self, *, review_only=False) -> None:
         """单图速发：multipart（payload + image）→ 依次发到勾选的平台。"""
         from .single import (
+            MAX_IMAGES,
             SINGLE_PLATFORMS,
             SinglePost,
-            platform_ready,
+            DuplicateSubmission,
             publish_single,
         )
 
@@ -1435,25 +1562,47 @@ class WebHandler(BaseHTTPRequestHandler):
         if not files:
             self._json(400, {"error": "没有收到图片"})
             return
-        filename, blob = files[0]
-        suffix = Path(str(filename or "")).suffix.lower()
-        if suffix not in (".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp"):
-            suffix = ".jpg"
-        platforms = [
-            str(p) for p in (data.get("platforms") or []) if str(p) in SINGLE_PLATFORMS
-        ]
+        if len(files) > MAX_IMAGES:
+            self._json(400, {"error": f"一次最多 {MAX_IMAGES} 张图（B站动态单条上限），当前 {len(files)} 张"})
+            return
+        platforms = list(dict.fromkeys(str(p) for p in (data.get("platforms") or []) if str(p) in SINGLE_PLATFORMS))
         if not platforms:
             self._json(400, {"error": "请至少选择一个平台"})
             return
 
-        stamp = time.strftime("%Y%m%d-%H%M%S")
+        heybox_cookie = str(data.get("heybox_cookie") or "").strip() if "xiaoheihe" in platforms else ""
+        if heybox_cookie and ("=" not in heybox_cookie or re.search(r"[\r\n\x00]", heybox_cookie)):
+            self._json(400, {"error": "请粘贴小黑盒请求头中完整的单行 Cookie"})
+            return
+
+        try:
+            app, _ = self._single_app()
+            if heybox_cookie:
+                app.platforms["xiaoheihe"].cookies = {"cookie": heybox_cookie}
+            checks = []
+            problem = self._preflight_error(app, platforms, single=True, summary=checks)
+            if problem:
+                self._json(409, problem)
+                return
+        except Exception as exc:
+            self._json(400, {"error": f"发布前检查失败：{exc}"})
+            return
+        stamp = time.strftime("%Y%m%d-%H%M%S") + "-" + secrets.token_hex(4)
         workdir = Path(self._config_path()).parent / "output" / "single" / stamp
         workdir.mkdir(parents=True, exist_ok=True)
-        image_path = workdir / f"image{suffix}"
-        image_path.write_bytes(blob)
+        image_paths: list[Path] = []
+        for index, (filename, blob) in enumerate(files, 1):
+            suffix = Path(str(filename or "")).suffix.lower()
+            if suffix not in (".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp"):
+                suffix = ".jpg"
+            # 顺序就是前端的排列顺序（multipart part 顺序）
+            path = workdir / f"image-{index:02d}{suffix}"
+            path.write_bytes(blob)
+            image_paths.append(path)
 
         post = SinglePost(
-            image=image_path,
+            image=image_paths[0],
+            images=image_paths,
             url=str(data.get("url") or ""),
             author=str(data.get("author") or ""),
             translator=str(data.get("translator") or ""),
@@ -1463,44 +1612,59 @@ class WebHandler(BaseHTTPRequestHandler):
             caption=str(data.get("caption") or ""),
             note=str(data.get("note") or ""),
         )
+        review_only = review_only or bool(data.get("review_only"))
+        if review_only or data.get("marker"):
+            from .single import build_chapter
+            try:
+                chapter = build_chapter(post, platforms, workdir=workdir)
+                report = review(app, platforms, [chapter], checks, single=True)
+                if review_only:
+                    self._json(200, report)
+                    return
+                if data["marker"] != report["marker"] or data.get("checks") != checks:
+                    raise ValueError("图片或账号检查结果发生变化，请重新确认")
+            except Exception as exc:
+                shutil.rmtree(workdir, ignore_errors=True)
+                self._json(409, {"error": str(exc)})
+                return
+            finally:
+                if review_only:
+                    shutil.rmtree(workdir, ignore_errors=True)
         state = self.server.state
         with state.publish_lock:
             if state.running:
+                shutil.rmtree(workdir, ignore_errors=True)
                 self._json(409, {"error": "已有发布任务在运行，请等它结束"})
                 return
             state.running = True
         try:
-            app, _ = self._single_app()
-            ready = [k for k in platforms if platform_ready(app, k)[0]]
-            skipped = [
-                f"{k}：{platform_ready(app, k)[1]}" for k in platforms if k not in ready
-            ]
-            if not ready:
-                self._json(
-                    400,
-                    {
-                        "error": "勾选的平台都还没配置好：" + "；".join(skipped),
-                    },
-                )
-                return
-            for key in ready:
+            for key in platforms:
                 state.ring.append(
-                    "INFO", f"单图速发：开始发布到 {key}（{image_path.name}）"
+                    "INFO",
+                    f"单图速发：开始发布到 {key}（{len(image_paths)} 张图，"
+                    f"{image_paths[0].name}…）",
                 )
             results = publish_single(
                 app,
                 post,
-                ready,
-                workdir=workdir,
+                platforms,
+                workdir=workdir, record=True, allow_duplicate=data.get("allow_duplicate") is True,
                 progress=lambda key, msg: state.ring.append("INFO", msg),
             )
+        except DuplicateSubmission as exc:
+            shutil.rmtree(workdir, ignore_errors=True)
+            failure = (409, {"error": str(exc), "duplicate": True})
         except Exception as exc:  # noqa: BLE001
             state.ring.append("ERROR", f"单图速发失败：{exc}")
-            self._json(500, {"error": f"发布失败：{exc}"})
-            return
+            failure = (500, {"error": f"发布失败：{exc}"})
+        else:
+            failure = None
         finally:
             with state.publish_lock:
                 state.running = False
+        if failure:
+            self._json(*failure)
+            return
 
         rows = []
         for result in results:
@@ -1510,18 +1674,17 @@ class WebHandler(BaseHTTPRequestHandler):
                     "status": result.status,
                     "url": result.url or "",
                     "urls": list((result.details or {}).get("urls") or []),
+                    "draft": bool(result.details.get("draft")),
                     "message": result.message or "",
                 }
             )
-            mark = "✓" if result.status == "ok" else "✗"
+            mark = {"ok": "✓", "partial": "待核实"}.get(result.status, "✗")
             state.ring.append(
                 "INFO",
                 f"单图速发 {mark} {result.platform}：{result.message or result.status}"
                 + (f" {result.url}" if result.url else ""),
             )
-        for note in skipped:
-            state.ring.append("WARN", f"单图速发跳过 {note}")
-        self._json(200, {"ok": True, "results": rows, "skipped": skipped})
+        self._json(200, {"ok": True, "results": rows, "skipped": []})
 
     def _api_config_profiles_get(self) -> None:
         """列出配置预设（只含名称/时间，不含 Cookie 等敏感内容）。"""
@@ -1815,8 +1978,30 @@ class WebHandler(BaseHTTPRequestHandler):
                 self._json(409, {"error": "已有发布任务在运行，请等待完成"})
                 return
             state.running = True
+        try:
+            app = self._app_from(data)
+            names = [k for k, v in data["config"]["platforms"].items()
+                     if v.get("enabled") and k in PLATFORM_CLASSES]
+            problem = self._preflight_error(app, names)
+            if not problem and data.get("accounts") and Runner(app).accounts(names) != data["accounts"]:
+                raise ValueError("发布账号与确认时不一致，请重新检查")
+        except Exception as exc:
+            with state.publish_lock:
+                state.running = False
+            self._json(400, {"error": f"发布前检查失败：{exc}"})
+            return
+        if problem:
+            with state.publish_lock:
+                state.running = False
+            self._json(409, problem)
+            return
         # 页面编辑的真值在前端：发布前按清单把增/删/改/排序一次性落盘
         try:
+            if data.get("marker"):
+                pending = load_chapters(comic_dir, only_chapters=data.get("chapters") or None)
+                report = review(app, names, pending, [], edits=data.get("edits"), uploads=upload_files)
+                if report["marker"] != data["marker"]:
+                    raise ValueError("内容已经变化，请重新预检")
             _materialize_edits(comic_dir, data.get("edits"), upload_files)
         except Exception as exc:
             with state.publish_lock:
@@ -1824,11 +2009,45 @@ class WebHandler(BaseHTTPRequestHandler):
             self._json(400, {"error": f"落盘页面改动失败：{exc}"})
             return
         only = [str(c) for c in (data.get("chapters") or [])] or None
-        names = _enabled_with_cookie(data.get("config") or {})
-        if not names:
+        try:
+            chapters = load_chapters(comic_dir, only_chapters=only)
+            runner = Runner(app)
+            if not data.get("marker"):
+                runner.validate_targets(chapters, names)
+            content_issues = [] if data.get("retry_id") else validate_schedule_content(comic_dir, names, only)
+            signatures = report["signatures"] if data.get("marker") else inspect_chapters(chapters)
+            jobs = recent(app.common.output_dir)
+            retry_id = data.get("retry_id")
+            resume_comments = None
+            if retry_id:
+                original = next((j for j in jobs if j["id"] == retry_id), None)
+                if not original or original.get("source") != str(Path(comic_dir).resolve()) or len(names) != 1 or not only or len(only) != 1:
+                    raise ValueError("未找到对应的单项重试记录")
+                row = next((r for r in original["rows"] if r["platform"] == names[0]
+                            and r["chapter"] == only[0]), None)
+                if row and names[0] == "xiaoheihe" and row["status"] == "partial":
+                    resume_comments = row.get("resume_comments")
+                if not row or (not resume_comments and row["status"] not in ("failed", "pending")) or (
+                    row["signature"] != signatures.get(only[0])
+                ):
+                    raise ValueError("任务状态或图片已变化，请加载原目录核对")
+            warnings = previous(jobs, chapters, names, signatures)
+            if retry_id:
+                later = jobs[:jobs.index(original)]
+                if previous(later, chapters, names, signatures):
+                    raise ValueError("已有后续投稿记录，请查看最新一条，避免重复提交")
+            problem = None
+            if content_issues and not data.get("allow_incomplete"):
+                problem = {"error": "请核对发布内容：" + "；".join(content_issues[:5]), "incomplete": True}
+            elif warnings and not resume_comments and not data.get("allow_duplicate"):
+                problem = {"error": "相同图片已有投稿或待核实记录，请先核对：" + "、".join(warnings[:8]),
+                           "duplicate": True}
+        except Exception as exc:
+            problem = {"error": str(exc), "duplicate": False}
+        if problem:
             with state.publish_lock:
                 state.running = False
-            self._json(400, {"error": "没有启用的平台或都未填 Cookie"})
+            self._json(409, dict(problem, applied=bool(data.get("edits"))))
             return
         state.ring.append("INFO", f"开始发布到：{', '.join(names)}（章节 {only or '全部'}）")
         skipped = _filled_but_disabled(data.get("config") or {}, names)
@@ -1845,18 +2064,23 @@ class WebHandler(BaseHTTPRequestHandler):
 
         def worker() -> None:
             try:
-                app = build_app(data.get("config") or {})
                 runner = Runner(app)
                 results = runner.run_publish(
-                    comic_dir, names=names, only_chapters=only, confirm=False
+                    comic_dir, names=names, only_chapters=only, confirm=False, prechecked=True, signatures=signatures, resume_comments=resume_comments
                 )
                 ok = sum(1 for r in results if r.status == "ok")
                 partial = sum(1 for r in results if r.status == "partial")
                 failed = sum(1 for r in results if r.status == "failed")
                 skipped = sum(1 for r in results if r.status == "skipped")
+                issues = [
+                    {"platform": r.platform, "title": r.title, "status": r.status,
+                     "message": r.message}
+                    for r in results if r.status != "ok"
+                ]
                 state.ring.append(
-                    "INFO",
-                    f"发布完成：成功 {ok}，部分成功 {partial}，失败 {failed}，跳过 {skipped}",
+                    "WARNING" if issues else "INFO",
+                    f"发布完成：成功 {ok}，部分成功或待核实 {partial}，失败 {failed}，跳过 {skipped}",
+                    publish_issues=issues,
                 )
                 for r in results:
                     url = f" {r.url}" if r.url else ""
@@ -2247,7 +2471,11 @@ class WebHandler(BaseHTTPRequestHandler):
             self._json(400, {"error": "缺少漫画目录"})
             return
         try:
-            _materialize_edits(comic_dir, data.get("edits"), upload_files)
+            with self.server.state.publish_lock:
+                if self.server.state.running:
+                    self._json(409, {"error": "发布进行中，请稍后再应用改动"})
+                    return
+                _materialize_edits(comic_dir, data.get("edits"), upload_files)
         except Exception as exc:
             logging.getLogger(LOGGER_NAME).error(
                 "应用页面改动失败：%s", exc, exc_info=True,
@@ -2336,6 +2564,40 @@ def _materialize_edits(
     if not isinstance(edits, dict):
         raise ValueError("edits 必须是 {章节: {pages}}")
     chapters = load_chapters(comic_dir, strict=False)
+    # 先检查整批上传，避免后一个章节的新图损坏时前一个章节已被覆盖。
+    from io import BytesIO
+    from PIL import Image
+
+    available = {c.key: {p.name for p in c.pages} for c in chapters}
+    for key, edit in edits.items():
+        items = edit.get("pages") if isinstance(edit, dict) else None
+        if key not in available or not isinstance(items, list) or not items:
+            raise ValueError(f"章节不存在或页面清单为空：{key}")
+        used = set()
+        sources = set()
+        for item in items:
+            if not isinstance(item, dict) or len({"keep", "rename", "set"} & item.keys()) != 1:
+                raise ValueError(f"章节 {key} 的页面清单不合法")
+            name = str(item.get("set") or item.get("rename") or item.get("keep") or "")
+            if not name or Path(name).name != name or Path(name).suffix.lower() not in IMAGE_EXTS:
+                raise ValueError(f"无效图片名称：{name}")
+            if name.casefold() in used:
+                raise ValueError(f"最终页名重复：{name}")
+            used.add(name.casefold())
+            if "set" in item:
+                blob = upload_files.get(str(item.get("upload") or ""))
+                if not blob:
+                    raise ValueError(f"缺少上传的页面内容：{name}")
+                try:
+                    with Image.open(BytesIO(blob)) as im:
+                        im.load()
+                except Exception as exc:
+                    raise ValueError(f"{key} 的新图片 {name} 无法读取，原图未修改") from exc
+            else:
+                source = item.get("keep") if "keep" in item else item.get("from")
+                if source not in available[key] or source in sources:
+                    raise ValueError(f"页面不存在或被重复使用：{source}")
+                sources.add(source)
     for chapter_key, edit in edits.items():
         chapter = next((c for c in chapters if c.key == str(chapter_key)), None)
         if chapter is None:
@@ -2345,35 +2607,10 @@ def _materialize_edits(
         folder = chapter.source_dir
         by_name = {p.name: p for p in chapter.pages}
         items = edit.get("pages") or []
-        # 最终清单里会出现哪些名字及出现次数（keep/set 名字 + rename 新名）。
-        # rename 目标与磁盘残留旧页同名是允许的：那个旧页会被差集删除或覆盖。
-        # 真正冲突的是“目标名同时被其它清单条目占用”（同一名字出现两次）。
-        name_use: dict[str, int] = {}
-        for it in items:
-            if not isinstance(it, dict):
-                continue
-            if "keep" in it:
-                name = str(it["keep"])
-                name_use[name] = name_use.get(name, 0) + 1
-            elif "rename" in it:
-                name = str(it["rename"])
-                name_use[name] = name_use.get(name, 0) + 1
-            elif "set" in it:
-                name = str(it["set"])
-                name_use[name] = name_use.get(name, 0) + 1
-        final_names = set(name_use)
         moving_away = {
             str(it.get("from"))
             for it in items if isinstance(it, dict) and "rename" in it
         }
-        # 阶段一前置校验：最终页名出现两次以上（set/rename/keep 指向同名）
-        # 必须在改任何文件之前拦截——否则阶段二写盘后才报错会留下损坏状态。
-        dup_names = [name for name, count in name_use.items() if count > 1]
-        if dup_names:
-            raise ValueError(
-                f"最终页名重复：{', '.join(sorted(dup_names))}（章节 {chapter_key}）"
-            )
-
         # ---- 阶段一：全量校验 + 暂存（失败即整体回滚，磁盘零损伤） ----
         staged: list[tuple[Path, str]] = []  # (暂存文件, 最终名)
         staged_renames: list[tuple[str, Path]] = []  # (原名, 暂存文件)——回滚用

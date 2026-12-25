@@ -1171,7 +1171,7 @@ class EhentaiPublisher(BasePublisher):
             return PublishResult.failed(self.key, chapter, message or "e-hentai 拒绝了本次上传")
 
         if re.search(r"success|已上传|上传成功|received", plain, re.I):
-            return PublishResult.ok(
+            return PublishResult.partial(
                 self.key,
                 chapter,
                 url=final_url,
@@ -1182,7 +1182,7 @@ class EhentaiPublisher(BasePublisher):
         return PublishResult.failed(
             self.key,
             chapter,
-            "e-hentai 返回了无法自动识别的页面（已保存到 output/debug），请检查上传资格与图片合规性",
+            "提交结果待核实，e-hentai 返回了无法自动识别的页面（已保存到 output/debug），请检查上传资格与图片合规性",
         )
 
     def _publish_created_draft(
@@ -1251,6 +1251,7 @@ class EhentaiPublisher(BasePublisher):
                 self.key,
                 chapter,
                 url=manage_url,
+                draft=True,
                 message=(
                     f"已创建草稿并上传 {actual_pages}/{page_count} 页（未发布）。"
                     "可在 My Uploads 中手动发布："
@@ -1280,19 +1281,14 @@ class EhentaiPublisher(BasePublisher):
             try:
                 pub = self.http.get(
                     publish_url,
+                    retry=False,
                     headers={"Referer": manage_url},
                     allow_redirects=True,
                 )
             except Exception as exc:
-                self.log.warning("发布请求失败（第 %d 次）：%s", attempt, exc)
-                if attempt < attempts:
-                    time.sleep(retry_wait * attempt)
-                    continue
-                return PublishResult.failed(
-                    self.key,
-                    chapter,
-                    f"图片已上传到草稿（ulgid={ulgid}），但发布请求失败：{exc}。"
-                    f"请到 My Uploads 手动发布：{manage_url}",
+                return PublishResult.partial(
+                    self.key, chapter, manage_url,
+                    f"正式发布结果待核实（ulgid={ulgid}）：{exc}。请到 My Uploads 核对后再操作",
                     pages=actual_pages,
                     draft_ulgid=ulgid,
                 )

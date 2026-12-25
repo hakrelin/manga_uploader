@@ -25,9 +25,6 @@ from .comic import find_meta_file, load_chapters, read_meta
 from .util import IMAGE_EXTS, ensure_utf8
 
 
-SKIP_DIRS = {".git", "__pycache__", "output", "out", "prepared", "preview", "thumbnails"}
-
-
 def _endpoint(base: str) -> tuple[str, int, bool]:
     parsed = urlparse(base if "://" in base else "http://" + base)
     host = parsed.hostname or "127.0.0.1"
@@ -206,8 +203,6 @@ def package_comic(
     chapters = load_chapters(root, only_chapters=only_chapters, strict=False)
     if not chapters:
         raise ValueError("没有可打包的章节")
-    selected_dirs = {ch.source_dir.name for ch in chapters}
-    include_root_files = not any(ch.source_dir != root for ch in chapters)
     meta = [
         {"key": ch.key, "title": ch.title, "pages": len(ch.pages)}
         for ch in chapters
@@ -220,21 +215,37 @@ def package_comic(
             "comic.json",
             "comic.yaml",
         }
-        for child in sorted(root.iterdir()):
-            if child.is_file():
-                if child.name.lower() in root_meta_names or include_root_files:
-                    zf.write(child, f"manga/{child.name}")
-                continue
-            if child.is_dir() and child.name not in SKIP_DIRS and not child.name.startswith("."):
-                if child.name in selected_dirs:
-                    for path in sorted(child.rglob("*")):
-                        if path.is_dir():
-                            continue
-                        rel = path.relative_to(root)
-                        if any(part in SKIP_DIRS or part.startswith(".") for part in rel.parts):
-                            continue
-                        zf.write(path, f"manga/{rel.as_posix()}")
+        # 仅收集清单引用的页面、封面和元数据，避免同目录配置/备份跟随上传。
+        files = set()
+        for chapter in chapters:
+            files.update(chapter.pages)
+            if chapter.cover and chapter.cover.suffix.lower() in IMAGE_EXTS:
+                files.add(chapter.cover)
+            for folder in (root, chapter.source_dir):
+                files.update(f for f in folder.iterdir() if f.name.lower() in root_meta_names)
+        for path in sorted(files):
+            rel = path.relative_to(root)
+            if not path.resolve().is_relative_to(root) or path.is_symlink():
+                raise ValueError(f"文件超出漫画目录或为符号链接：{rel}")
+            zf.write(path, f"manga/{rel.as_posix()}")
     return {"chapters": meta}
+
+
+def selected_config(config: dict, platforms: list[str]) -> dict:
+    """云端仅需要本次选中的平台和发布参数。"""
+    allowed = {"timeout", "retries", "interval_seconds", "max_width", "max_height",
+               "quality", "max_bytes_mb", "parallel", "dry_run", "verbose"}
+    return {
+        "common": {k: v for k, v in (config.get("common") or {}).items() if k in allowed},
+        "platforms": {k: v for k, v in (config.get("platforms") or {}).items() if k in platforms},
+    }
+
+
+def retry_job(server, token, job_id):
+    data = _json_request(server, token, "GET", "/api/jobs", timeout=30)
+    if not data.get("safe_tasks"):
+        raise ValueError("旧版调度服务可能重发已成功的内容，请先更新调度服务再重试")
+    return _json_request(server, token, "POST", f"/api/jobs/{job_id}/retry", timeout=60)
 
 
 def schedule_job(
@@ -252,26 +263,41 @@ def schedule_job(
     accounts: Optional[dict[str, str]] = None,
 ) -> dict[str, Any]:
     """创建任务 → 打包上传 → 提交。返回服务器任务对象。"""
+    config = selected_config(config_payload, platforms)
+    xhh = config["platforms"].get("xiaoheihe")
+    if xhh is not None:
+        settings = dict(xhh.get("settings") or {})
+        if str(settings.get("publish_draft", True)).strip().lower() in ("true", "1", "yes", "on"):
+            if settings.get("overflow_mode") == "private_comment":
+                if not _json_request(server, token, "GET", "/api/jobs").get("safe_tasks"):
+                    raise ValueError("旧版调度服务不支持显式私密续评，请更新调度服务")
+            else:
+                settings["overflow_mode"] = "post"
+            config["platforms"]["xiaoheihe"] = dict(xhh, settings=settings)
     data = _json_request(
         server,
         token,
         "POST",
         "/api/jobs",
         {
-            "config": config_payload,
+            "config": config,
             "platforms": platforms,
             "chapters": chapters,
             "publish_at": publish_at,
             "title": title,
             "dry_run": bool(dry_run),
             # 创建任务那一刻的账号快照（贴吧/B站），用于界面核对
-            "accounts": dict(accounts or {}),
+            "accounts": {k: v for k, v in (accounts or {}).items() if k in platforms},
         },
     )
     job = data["job"]
     upload_url = data["upload_url"]
-    zip_path = keep_zip or Path(tempfile.mkstemp(suffix=".zip", prefix="manga_sched_")[1])
-    zip_path = Path(zip_path)
+    if keep_zip:
+        zip_path = Path(keep_zip)
+    else:
+        fd, filename = tempfile.mkstemp(suffix=".zip", prefix="manga_sched_")
+        os.close(fd)
+        zip_path = Path(filename)
     try:
         package_comic(comic_dir, zip_path, only_chapters=chapters)
         upload_file_raw(server, token, upload_url, zip_path)
@@ -282,7 +308,8 @@ def schedule_job(
             try:
                 zip_path.unlink(missing_ok=True)
             except OSError:
-                pass
+                import logging
+                logging.getLogger(__name__).warning("无法清理定时任务临时包 %s", zip_path)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -379,7 +406,8 @@ def main(argv: Optional[list[str]] = None) -> int:
             if args.action == "delete":
                 _json_request(args.server, token, "DELETE", path)
             else:
-                result = _json_request(args.server, token, "POST", path + ("/retry" if args.action == "retry" else "/cancel"))
+                result = (retry_job(args.server, token, args.id) if args.action == "retry" else
+                          _json_request(args.server, token, "POST", path + "/cancel"))
                 print("已执行：", _fmt(result["job"]))
             return 0
     except Exception as exc:

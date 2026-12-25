@@ -264,6 +264,7 @@ class TestTiebaPublisherMock(unittest.TestCase):
         tieba_mod.NEW_MOINDEX_URL = cls._orig["newmoindex"]
         tieba_mod.SYS_USER_URL = cls._orig["sys_user"]
         cls.server.shutdown()
+        cls.server.server_close()
 
     def setUp(self):
         _Handler.log = []

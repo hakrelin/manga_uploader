@@ -22,6 +22,8 @@ token 是一个 JWT，`iat`/`exp` 间隔固定 30 天，**上传/提交接口会
 
 from __future__ import annotations
 
+from ..upload_progress import before_submit, cached_upload
+
 import base64
 import json
 import mimetypes
@@ -352,7 +354,7 @@ class ZaimanhuaPublisher(BasePublisher):
         try:
             payload = resp.json()
         except ValueError as exc:  # pragma: no cover
-            raise PublisherError(f"再漫画 提交接口未返回 JSON：{resp.text[:200]}") from exc
+            raise PublisherError(f"提交结果待核实，再漫画提交接口未返回 JSON：{resp.text[:200]}") from exc
         if payload.get("errno") != 0:
             self.http._dump(resp, tag="zaimanhua-submit")
             if is_login_error(payload):
@@ -396,7 +398,7 @@ class ZaimanhuaPublisher(BasePublisher):
                     page.path.name,
                     f"{page.size_bytes / 1024 / 1024:.2f}MB",
                 )
-                page_urls.append(self._upload_page(page))
+                page_urls.append(cached_upload(page, cate, lambda: self._upload_page(page)))
                 self.progress(
                     "upload",
                     index,
@@ -416,6 +418,7 @@ class ZaimanhuaPublisher(BasePublisher):
                 "pageUrls": page_urls,
             }
             self.log.info("提交章节：%s - %s", body["name"], body["chapter"])
+            before_submit()
             self._submit_chapter(body)
             return PublishResult.ok(
                 self.key,

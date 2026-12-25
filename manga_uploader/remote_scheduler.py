@@ -32,7 +32,7 @@ from urllib.parse import parse_qs, urlparse
 
 from . import util
 from .comic import load_chapters
-from .remote_client import validate_schedule_content
+from .remote_client import selected_config, validate_schedule_content
 from .webui import build_app
 
 
@@ -114,6 +114,12 @@ class JobStore:
                 self._jobs = raw.get("jobs") if isinstance(raw, dict) else {}
             except (OSError, json.JSONDecodeError):
                 self._jobs = {}
+        for job in self._jobs.values():
+            if job.get("status") == "running":
+                job.update(status="error", finished_at=fmt_time(now_epoch()),
+                           error="调度服务中断，请先核实平台记录。仅可重试失败或尚未提交的项目。")
+                if not job.get("result"):
+                    job["unknown_submission"] = True
         self.flush()
 
     def flush(self) -> None:
@@ -158,7 +164,7 @@ class JobStore:
             )
         job_dir.mkdir(parents=True, exist_ok=True)
         (job_dir / "config.json").write_text(
-            json.dumps(payload.get("config") or {}, ensure_ascii=False, indent=1),
+            json.dumps(selected_config(payload.get("config") or {}, platforms), ensure_ascii=False, indent=1),
             encoding="utf-8",
         )
         job = {
@@ -179,12 +185,12 @@ class JobStore:
             "accounts": {
                 str(k): str(v)
                 for k, v in (payload.get("accounts") or {}).items()
-                if str(v).strip()
+                if k in platforms and str(v).strip()
             },
             "accounts_snapshot": {
                 str(k): str(v)
                 for k, v in (payload.get("accounts") or {}).items()
-                if str(v).strip()
+                if k in platforms and str(v).strip()
             },
             "dry_run": bool(payload.get("dry_run")),
             "comic_dir": "",
@@ -329,7 +335,7 @@ class JobStore:
                 raise ValueError("任务正在执行，不能取消")
             if job["status"] in ("done", "failed", "error", "canceled"):
                 return job
-        return self._mutate(job_id, status="canceled", finished_at=fmt_time(now_epoch()))
+            return self._mutate(job_id, status="canceled", finished_at=fmt_time(now_epoch()))
 
     def delete(self, job_id: str) -> None:
         with self.lock:
@@ -343,10 +349,21 @@ class JobStore:
         shutil.rmtree(self.job_dir(job_id), ignore_errors=True)
 
     def retry(self, job_id: str) -> dict[str, Any]:
+        with self.lock:
+            return self._retry_locked(job_id)
+
+    def _retry_locked(self, job_id):
         job = self.get(job_id)
         if job is None:
             raise KeyError(job_id)
-        if not job.get("comic_dir") or not Path(job["comic_dir"]).is_dir():
+        if job["status"] not in ("failed", "error") or job.get("unknown_submission"):
+            raise ValueError("无法安全重试，请先核实原任务")
+        rows = (job.get("result") or {}).get("rows", [])
+        if rows and any(r.get("platform") not in job["platforms"] or not r.get("chapter") for r in rows):
+            raise ValueError("原任务的发布明细不完整，请人工核实")
+        if rows and not any(row["status"] in ("failed", "pending") for row in rows):
+            raise ValueError("没有可安全重试的项目")
+        if job.get("payload_cleaned") or not job.get("comic_dir") or not Path(job["comic_dir"]).is_dir():
             raise ValueError("任务缺少漫画内容，无法重试")
         return self._mutate(
             job_id,
@@ -355,7 +372,8 @@ class JobStore:
             publish_at_text="立即发布",
             started_at="",
             finished_at="",
-            result=None,
+            cleanup_at=None,
+            cleanup_full_at=None,
             error="",
         )
 
@@ -464,22 +482,30 @@ def execute_job(store: JobStore, job_id: str) -> None:
                 if snapshot.get(k) and snapshot.get(k) != actual_accounts[k]
             ]
             if mismatch:
-                logging.getLogger(util.LOGGER_NAME).warning(
-                    "⚠ 账号与创建任务时不一致：" + "；".join(mismatch)
-                )
+                raise ValueError("账号与创建任务时不一致，已暂停发布，请核对：" + "；".join(mismatch))
         # 到点前再校验一次：没有标题/简介的任务直接失败，绝不发空内容
         problems = validate_schedule_content(
             job["comic_dir"], job["platforms"], job["chapters"]
         )
         if problems:
             raise ValueError("发布前内容校验失败：" + "；".join(problems))
+        prior = (job.get("result") or {}).get("rows", [])
+        pairs = {(r["platform"], r["chapter"]) for r in prior if r["status"] in ("failed", "pending")} if prior else None
+        saved = {(r["platform"], r["chapter"]): r for r in prior}
+
+        def checkpoint(rows):
+            for row in rows:
+                saved[row["platform"], row["chapter"]] = dict(row)
+            store._mutate(job_id, result=summarize_rows(list(saved.values())))
+
         results = runner.run_publish(
             job["comic_dir"],
-            names=job["platforms"],
-            only_chapters=job["chapters"],
+            names=sorted({n for n, _ in pairs}) if pairs else job["platforms"],
+            only_chapters=sorted({c for _, c in pairs}) if pairs else job["chapters"],
+            pairs=pairs, checkpoint=checkpoint,
             confirm=False,
         )
-        summary = summarize(results)
+        summary = summarize_rows(list(saved.values())) if saved else summarize(results)
         report_file = job_dir / "report.json"
         report_file.write_text(
             json.dumps(summary, ensure_ascii=False, indent=1),
@@ -490,7 +516,9 @@ def execute_job(store: JobStore, job_id: str) -> None:
             summary["note"] = (
                 "dry_run：仅生成计划，未真正发布" if job.get("dry_run") else "未产生发布结果"
             )
-        status = "done" if (counts.get("failed") or 0) == 0 else "failed"
+        status = "failed" if counts.get("failed") or counts.get("pending") else "done"
+        if not results and not job.get("dry_run"):
+            status = "error"
         store._mutate(
             job_id,
             status=status,
@@ -515,22 +543,16 @@ def _make_runner(app):
     return Runner(app)
 
 
-def summarize(results) -> dict[str, Any]:
-    rows = []
+def summarize(results):
+    from .history import receipt
+    return summarize_rows([dict(receipt(r), pages=getattr(r, "pages", None)) for r in results])
+
+
+def summarize_rows(rows):
     counts = {"ok": 0, "partial": 0, "failed": 0, "skipped": 0}
-    for r in results:
-        counts[r.status] = counts.get(r.status, 0) + 1
-        rows.append(
-            {
-                "platform": r.platform,
-                "chapter": r.chapter,
-                "title": r.title,
-                "status": r.status,
-                "url": r.url,
-                "message": r.message,
-                "pages": getattr(r, "pages", None),
-            }
-        )
+    for row in rows:
+        status = row["status"]
+        counts[status] = counts.get(status, 0) + 1
     return {"counts": counts, "rows": rows}
 
 
@@ -552,17 +574,19 @@ class SchedulerState:
 
     def _tick(self) -> None:
         now = now_epoch()
-        for job in self.store.list():
-            if job["status"] != "pending":
-                self._maybe_cleanup(job, now)
-                continue
-            if now >= float(job["publish_at"]):
-                self.store._mutate(
-                    job["id"],
-                    status="running",
-                    started_at=fmt_time(now_epoch()),
-                )
-                execute_job(self.store, job["id"])
+        for candidate in self.store.list():
+            # 取消、重试和清理可能同时发生，持锁复核后认领，发布期间释放锁。
+            with self.store.lock:
+                job = self.store.get(candidate["id"])
+                if not job:
+                    continue
+                if job["status"] != "pending":
+                    self._maybe_cleanup(job, now)
+                    continue
+                if now < float(job["publish_at"]):
+                    continue
+                self.store._mutate(job["id"], status="running", started_at=fmt_time(now))
+            execute_job(self.store, job["id"])
 
     def _maybe_cleanup(self, job: dict[str, Any], now: float) -> None:
         """完成/取消的任务：先清大文件（zip/解包/Cookie 配置），到期再删整条记录。"""
@@ -607,7 +631,7 @@ def json_response(handler: BaseHTTPRequestHandler, code: int, payload: Any) -> N
 
 
 class SchedulerHandler(BaseHTTPRequestHandler):
-    server_version = "manga-scheduler/1.0"
+    server_version = "manga-scheduler/1.1"
 
     @property
     def state(self) -> SchedulerState:
@@ -637,7 +661,7 @@ class SchedulerHandler(BaseHTTPRequestHandler):
         store = self.state.store
         try:
             if method == "GET" and path == "/api/jobs":
-                json_response(self, 200, {"ok": True, "jobs": store.list()})
+                json_response(self, 200, {"ok": True, "jobs": store.list(), "safe_tasks": True})
                 return
             if method == "GET" and path.startswith("/api/jobs/"):
                 job_id = path.split("/")[-1]

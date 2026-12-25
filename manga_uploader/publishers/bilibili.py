@@ -25,13 +25,18 @@ max_article_pages=100，超出自动拆成多篇专栏。
 
 from __future__ import annotations
 
+from ..http_client import HttpError
+from ..upload_progress import before_submit, cached_upload
+
 import html
 import json
 import math
 import mimetypes
 import random
 import re
+import tempfile
 import time
+from pathlib import Path
 from urllib.parse import quote
 
 from ..models import Chapter, CheckResult, PublishResult
@@ -117,6 +122,24 @@ class BilibiliRiskControlError(PublisherError):
         super().__init__(message)
         self.code = code
         self.aid = str(aid or "")
+
+
+def _to_upload_jpeg(path, *, max_side: int = 3000, quality: int = 90):
+    """把图片规范化成 ≤max_side 的 JPEG，用于图床 4100001 重试；失败返回 None。"""
+    try:
+        from PIL import Image, ImageOps
+    except Exception:  # pragma: no cover - PIL 是硬依赖，这里只是兜底
+        return None
+    try:
+        with Image.open(path) as im:
+            fixed = ImageOps.exif_transpose(im).convert("RGB")
+            if max(fixed.size) > max_side:
+                fixed.thumbnail((max_side, max_side), Image.LANCZOS)
+            out = Path(tempfile.mkdtemp()) / (Path(path).stem + "-fix.jpg")
+            fixed.save(out, "JPEG", quality=quality, optimize=True)
+            return out
+    except Exception:
+        return None
 
 
 class BilibiliPublisher(BasePublisher):
@@ -760,14 +783,14 @@ class BilibiliPublisher(BasePublisher):
         try:
             payload = resp.json()
         except ValueError:
-            raise PublisherError(f"B站 草稿接口未返回 JSON：{resp.text[:200]}")
+            raise PublisherError(f"提交结果待核实，B站 草稿接口未返回 JSON：{resp.text[:200]}")
         if payload.get("code") != 0:
             self.http._dump(resp, tag="bilibili-article-draft")
             self._raise_api_error("草稿保存", payload)
         aid = str(((payload.get("data") or {}).get("aid") or "")).strip()
         if not aid:
             self.http._dump(resp, tag="bilibili-article-draft")
-            raise PublisherError(f"B站 草稿响应缺少 aid：{payload}")
+            raise PublisherError(f"提交结果待核实，B站 草稿响应缺少 aid：{payload}")
         return aid
 
     def _final_article_id(self, payload: dict, aid: str) -> str:
@@ -806,7 +829,7 @@ class BilibiliPublisher(BasePublisher):
             try:
                 payload = resp.json()
             except ValueError:
-                raise PublisherError(f"B站 提交接口未返回 JSON：{resp.text[:200]}")
+                raise PublisherError(f"提交结果待核实，B站 提交接口未返回 JSON：{resp.text[:200]}")
             if payload.get("code") == 0:
                 return self._final_article_id(payload, aid)
             self.http._dump(resp, tag="bilibili-article-submit")
@@ -848,6 +871,7 @@ class BilibiliPublisher(BasePublisher):
             drafts: list[str] = []
             page_done = 0
             for index, group in enumerate(groups, 1):
+                aid = ""
                 try:
                     urls: list[str] = []
                     for page_index, page in enumerate(group, 1):
@@ -867,7 +891,7 @@ class BilibiliPublisher(BasePublisher):
                             len(groups),
                             page.path.name,
                         )
-                        urls.append(self._upload_article_image(page))
+                        urls.append(cached_upload(page, "article", lambda: self._upload_article_image(page)))
                         page_done += 1
                         self.progress(
                             "upload",
@@ -905,6 +929,7 @@ class BilibiliPublisher(BasePublisher):
                     self.log.info(
                         "保存专栏草稿 %d/%d：%s", index, len(groups), data["title"]
                     )
+                    before_submit()
                     aid = self._draft_article(data)
                     self.log.info("正式发布专栏 %d/%d（aid=%s）", index, len(groups), aid)
                     final_id = self._submit_article(aid, data)
@@ -940,7 +965,9 @@ class BilibiliPublisher(BasePublisher):
                             link,
                         )
                     continue
-                except PublisherError as exc:
+                except (PublisherError, HttpError) as exc:
+                    if aid:
+                        drafts.append(self._draft_link(str(aid)))
                     errors.append(f"第 {index} 篇专栏失败：{exc}")
                     self.log.error("第 %d 篇专栏失败：%s", index, exc)
                     continue
@@ -1079,29 +1106,48 @@ class BilibiliPublisher(BasePublisher):
             text = text[:897] + "…"
         return text
 
+    def _send_dynamic_file(self, url: str, headers: dict, path, category: str) -> dict:
+        with open(path, "rb") as fh:
+            data = {
+                "file_up": (getattr(path, "name", "image"), fh, "application/octet-stream"),
+                "category": category,
+                "biz": "new_dyn",
+            }
+            resp = self.http.post(url, files=data, headers=headers)
+        try:
+            payload = resp.json()
+        except ValueError as exc:
+            raise PublisherError(
+                f"B站 图片上传接口未返回 JSON：{resp.text[:200]}"
+            ) from exc
+        if payload.get("code") != 0:
+            self.http._dump(resp, tag="bilibili-upload")
+        return payload
+
     def _upload_dynamic_image(self, page, category: str) -> dict:
         # 动态图床上传要**在 query 里**带 csrf：只放 multipart 表单里会回
         # code=-111「CSRF 校验失败」（2026-12 实测；专栏/文集那类表单接口仍用表单 csrf）
         url = f"{DYNAMIC_UPLOAD_IMAGE_URL}?csrf={quote(self.csrf)}"
-        with open(page.path, "rb") as fh:
-            data = {
-                "file_up": (page.path.name, fh, "application/octet-stream"),
-                "category": category,
-                "biz": "new_dyn",
-            }
-            resp = self.http.post(
-                url,
-                files=data,
-                headers={"Referer": "https://t.bilibili.com/", "Origin": "https://t.bilibili.com"},
+        headers = {"Referer": "https://t.bilibili.com/", "Origin": "https://t.bilibili.com"}
+        payload = self._send_dynamic_file(url, headers, page.path, category)
+        if payload.get("code") == 4100001:
+            # 4100001「参数错误」：图床对格式/尺寸挑剔（EXIF 旋转图、超大长图、gif 等），
+            # 把图规范化成 ≤3000px 的 JPEG 再传一次，能覆盖绝大多数情况。
+            self.log.warning(
+                "B站 图片上传回 4100001（参数错误），转成 JPEG 后重试：%s", page.path.name
             )
-        payload = resp.json()
+            fixed = _to_upload_jpeg(page.path)
+            if fixed is not None:
+                payload = self._send_dynamic_file(url, headers, fixed, category)
+                if payload.get("code") == 0:
+                    self.log.info("转 JPEG 后上传成功：%s", page.path.name)
         if payload.get("code") != 0:
-            self.http._dump(resp, tag="bilibili-upload")
             code = payload.get("code")
             hint = {
                 -101: "账号未登录，Cookie 可能过期",
                 -111: "CSRF 校验失败，请刷新 bili_jct（或换用整段 Cookie 重新粘贴）",
                 -352: "风控校验失败，稍后重试或先手动发一条动态",
+                4100001: "图片格式/尺寸不被接受（已自动转 JPEG 重试仍失败，可先把这张图另存为普通 JPG 再发）",
             }.get(code, "")
             raise PublisherError(
                 f"B站 图片上传失败（code={code}）：{payload.get('message') or payload}"
@@ -1132,7 +1178,10 @@ class BilibiliPublisher(BasePublisher):
             data=json.dumps(body),
             headers={"Content-Type": "application/json"},
         )
-        payload = resp.json()
+        try:
+            payload = resp.json()
+        except ValueError as exc:
+            raise PublisherError("提交结果待核实，动态接口没有返回有效回执") from exc
         if payload.get("code") != 0:
             self.http._dump(resp, tag="bilibili-dyn")
             code = payload.get("code")
@@ -1147,7 +1196,7 @@ class BilibiliPublisher(BasePublisher):
             )
         dyn_id = (payload.get("data") or {}).get("dyn_id_str") or ""
         if not dyn_id:
-            raise PublisherError(f"B站 响应缺少 dyn_id_str：{payload}")
+            raise PublisherError(f"提交结果待核实，B站响应缺少 dyn_id_str：{payload}")
         return dyn_id
 
     def _publish_dynamic(self, chapter: Chapter) -> PublishResult:
@@ -1174,7 +1223,7 @@ class BilibiliPublisher(BasePublisher):
                             chapter_key=chapter.key,
                         )
                         self.log.info("上传图片 %s（第 %d/%d 组）", page.path.name, index, len(groups))
-                        pics.append(self._upload_dynamic_image(page, category))
+                        pics.append(cached_upload(page, category, lambda: self._upload_dynamic_image(page, category)))
                         page_done += 1
                         self.progress(
                             "upload",
@@ -1186,6 +1235,7 @@ class BilibiliPublisher(BasePublisher):
                     part_caption = caption
                     if len(groups) > 1:
                         part_caption = f"{caption}\n（第 {index}/{len(groups)} 部分）"
+                    before_submit()
                     dyn_id = self._create_dynamic(part_caption, pics)
                     url = f"https://t.bilibili.com/{dyn_id}"
                     published.append(url)
@@ -1197,7 +1247,7 @@ class BilibiliPublisher(BasePublisher):
                         f"第 {index}/{len(groups)} 条动态已发布",
                         chapter_key=chapter.key,
                     )
-                except PublisherError as exc:
+                except (PublisherError, HttpError) as exc:
                     errors.append(f"第 {index} 条动态失败：{exc}")
                     self.log.error("第 %d 条动态失败：%s", index, exc)
                     continue

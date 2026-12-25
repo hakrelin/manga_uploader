@@ -54,21 +54,32 @@ try {
       <header class="page-head">
         <div>
           <h1>发布漫画</h1>
-          <p class="page-sub">选择漫画 → 确认平台 → 发布到多平台</p>
+          <p class="page-sub">导入漫画 → 编辑内容 → 选择平台 → 自动检查 → 确认提交 → 查看结果</p>
         </div>
         <div class="head-actions">
-          <a class="btn btn-lg" href="/single.html" target="_blank" rel="noreferrer"
-             title="单图速发：一张图 + 来源链接 + 署名，一键发到贴吧/B站动态/小黑盒">🖼 单图速发</a>
+          <button class="btn btn-ghost" @click="nav = 'history'">查看结果</button>
+          <button class="btn btn-lg" :disabled="busy" @click="openSingle"
+             title="速发：1–9 张图 + 来源链接 + 署名，一键发到贴吧/B站动态/小黑盒">🖼 速发</button>
           <button class="btn btn-lg" :disabled="busy || running || !summary" @click="openSched">
             ⏱ 云端定时
           </button>
           <button class="btn btn-primary btn-lg" :disabled="busy || running" @click="publish">
-            {{ running ? '发布中…' : '一键发布' }}
+            {{ checkingPublish ? '正在检查账号和图片…' : running ? '发布中…' : '一键发布' }}
           </button>
         </div>
       </header>
 
       <div v-if="note" class="banner">{{ note }}</div>
+      <div v-if="publishIssues.length" class="banner" role="alert" style="display:block;overflow-wrap:anywhere">
+        <strong>上次发布有 {{ publishIssues.length }} 项需要处理</strong>
+        <div v-for="(issue, i) in publishIssues" :key="i">
+          <b>{{ schedPlatformLabel(issue.platform) }} · {{ issue.status === 'failed' ? '失败' : issue.status === 'skipped' ? '跳过' : '待核实' }}</b>
+          《{{ issue.title }}》{{ issue.message }}
+          <button v-if="looksLikeLoginProblem(issue.message)" class="btn btn-sm" @click="openAccount(issue.platform)">更新登录信息</button>
+        </div>
+        <button class="btn btn-sm" @click="logOpen = true">查看日志</button>
+        <button class="btn btn-sm" @click="publishIssues = []">关闭提示</button>
+      </div>
 
       <!-- 发布进度条：由后端 progress 事件实时更新 -->
       <div v-if="pubProgress.active" class="pub-progress">
@@ -115,12 +126,12 @@ try {
             <span class="plat-quick-label">发布平台</span>
             <div class="plat-quick-chips">
               <button v-for="c in cards" :key="'q-' + c.key" class="qchip"
-                      :class="{ on: quickTargets[c.key], warn: quickTargets[c.key] && !connected(c) }"
+                      :class="{ on: quickTargets[c.key], warn: quickTargets[c.key] && quickWarning(c) }"
                       :disabled="busy || running" :title="quickChipTitle(c)"
                       @click="toggleQuickPlatform(c)">
                 <span class="plat-dot" :class="'dot-' + c.key"></span>
                 <span>{{ platShort(c) }}</span>
-                <span class="qchip-mark">{{ quickTargets[c.key] ? (connected(c) ? '✓' : '!') : '+' }}</span>
+                <span class="qchip-mark">{{ quickTargets[c.key] ? (quickWarning(c) ? '!' : '✓') : '+' }}</span>
               </button>
             </div>
             <span class="plat-quick-hint">{{ quickPlatHint }}</span>
@@ -272,7 +283,7 @@ try {
               <option value="image_text">图文</option>
               <option value="article">文章</option>
             </select>
-            <span class="hint-text">改动在“一键发布”时生效（自动随配置保存）</span>
+            <span class="hint-text">{{ xhSettings.publish_draft ? (xhSettings.overflow_mode === "private_comment" ? "超限时将转为私密正式帖并续评" : "超限时拆成多份草稿") : "直接发布，按平台配置的可见范围提交" }}</span>
           </div>
           <p v-if="summary && !previewChapters.length && !previewText" class="hint-text">
             已加载：{{ (summary.meta||{}).title || (summary.meta||{}).author || "已选漫画" }} · {{ summary.pages }} 页，预览即将自动生成…
@@ -349,6 +360,46 @@ try {
       </div>
     </section>
 
+    <section v-show="nav === 'history'" class="page">
+      <header class="page-head">
+        <div><h1>任务中心</h1><p class="page-sub">最近 100 次本地发布 · 仅重试失败和未提交项。待核实的投稿请先查看原帖。</p></div>
+        <div class="head-actions">
+          <button class="btn" @click="refreshHistory" :disabled="historyBusy">刷新</button>
+          <button class="btn" @click="openSched">云端任务</button>
+          <button class="btn btn-primary" @click="downloadDiagnostics">导出脱敏诊断包</button>
+        </div>
+      </header>
+      <p class="hint-text">反馈问题只需分享诊断包。包内仅含版本、平台名、运行事件分类和结果状态。请勿直接分享 output 文件夹。</p>
+      <p v-if="!historyJobs.length" class="hint-text">{{ historyBusy ? '正在读取…' : '暂无新版发布记录。发布完成后可在这里查看结果。' }}</p>
+      <div v-if="historyJobs.length" class="head-actions">
+        <label>结果筛选 <select v-model="historyFilter" class="input" style="width:auto">
+          <option value="">全部状态</option>
+          <option v-for="label in historyLabels" :key="label">{{ label }}</option>
+        </select></label>
+        <span class="hint-text">{{ visibleJobs.length }} 次任务</span>
+      </div>
+      <div v-for="job in visibleJobs" :key="job.id" class="card">
+        <div class="card-head"><h2>{{ job.single ? '速发' : '漫画' }} · {{ job.time }}</h2><span class="hint-text">{{ job.rows.length }} 项</span></div>
+        <div class="card-body">
+          <div v-for="r in job.rows" :key="r.platform + ':' + r.chapter" class="history-entry">
+            <strong class="receipt-status" :data-state="resultLabel(r)">{{ resultLabel(r) }}</strong>
+            <div>{{ schedPlatformLabel(r.platform) }} · {{ r.title || r.chapter }} {{ r.account }}
+              <div class="hint-text">{{ r.message }}</div>
+              <div v-if="r.uploaded" class="hint-text">首帖上传阶段已完成 {{ r.uploaded }} 张，其中复用 {{ r.reused || 0 }} 张</div>
+              <div v-if="r.started" class="hint-text">{{ r.started }} {{ r.finished ? '至 ' + r.finished : '' }}
+                {{ r.pages ? ' · ' + r.pages + ' 页' : '' }} {{ r.comments ? ' · ' + r.comments + ' 条评论' : '' }}</div>
+            </div>
+            <div v-if="r.links?.length || r.url">
+              <template v-for="(link,idx) in (r.links?.length ? r.links : [r.url])" :key="link">
+                <a v-if="/^https?:\/\//i.test(link)" :href="link" target="_blank" rel="noopener noreferrer">{{ r.draft ? "查看草稿" : "查看原帖" }}{{ idx ? idx+1 : "" }} </a>
+              </template>
+            </div>
+            <button v-if="r.resume_comments || ['failed','pending'].includes(r.status)" class="btn btn-sm" :disabled="busy || running" @click="retryItem(job,r)">{{ r.resume_comments ? "只补失败评论" : "仅重试此项" }}</button>
+          </div>
+        </div>
+      </div>
+    </section>
+
     <!-- 平台账号 -->
     <section v-show="nav === 'accounts'" class="page">
       <header class="page-head">
@@ -394,11 +445,11 @@ try {
         </div>
       </div>
 
-      <div v-for="card in cards" :key="card.key" class="card acc-card" :class="{ expanded: expanded[card.key] }">
+      <div v-for="card in cards" :key="card.key" class="card acc-card" :id="'account-' + card.key" :class="{ expanded: expanded[card.key] }">
         <div class="acc-head" @click="toggleExpand(card.key)">
           <span class="plat-dot" :class="'dot-' + card.key"></span>
           <span class="acc-name">{{ card.label }}</span>
-          <span class="acc-status" :class="connected(card) ? 'ok' : 'dim'">{{ platStatus(card) }}</span>
+          <span class="acc-status" :class="connected(card) && statuses[card.key]?.some(s => !s.network && s.ok) ? 'ok' : 'dim'">{{ platStatus(card) }}</span>
           <span class="chevron">{{ expanded[card.key] ? '▾' : '▸' }}</span>
         </div>
         <div v-show="expanded[card.key]" class="acc-body">
@@ -442,7 +493,8 @@ try {
                 class="input" :placeholder="placeholder">
             </div>
             <!-- 常用发布设置控件（小黑盒等）：开关 / 下拉 / 数字 -->
-            <div v-for="(item, itemKey) in (card.controls || {})" :key="'ctrl-' + itemKey" class="field">
+            <div v-for="(item, itemKey) in (card.controls || {})" :key="'ctrl-' + itemKey" class="field"
+                 v-show="!advancedKeys(card).includes(itemKey) || expanded['advanced-' + card.key]">
               <label class="field-label">{{ item.label || itemKey }}</label>
               <select v-if="item.kind === 'select'" class="input"
                 v-model="config.platforms[card.key].settings[itemKey]">
@@ -463,6 +515,12 @@ try {
             </div>
           </div>
 
+          <div v-if="advancedKeys(card).length" class="head-actions" style="margin-top:12px">
+            <button class="btn btn-ghost btn-sm" @click="toggleExpand('advanced-' + card.key)">
+              {{ expanded['advanced-' + card.key] ? '收起高级设置' : '显示高级设置' }}
+            </button>
+            <button v-if="expanded['advanced-' + card.key]" class="btn btn-sm" @click="resetPlatform(card)">恢复本平台高级默认值</button>
+          </div>
           <p class="hint-text">代理<b>全自动</b>：国内站优先直连、直连不通自动换系统代理；e-hentai 优先系统代理、
             不通再退直连。哪条通走哪条，日志里会写当前路径，不用填地址。</p>
           <p class="hint-text">{{ card.hint }}</p>
@@ -565,6 +623,9 @@ try {
         </div>
       </div>
 
+      <details class="advanced-options">
+        <summary>高级设置 · 图片压缩与网络</summary>
+        <button class="btn btn-sm" @click="resetAdvanced">恢复高级设置默认值</button>
       <div class="card">
         <div class="card-head"><h2>图片压缩</h2></div>
         <div class="card-body">
@@ -595,7 +656,7 @@ try {
               <input type="number" min="1" step="1" v-model.number="config.common.timeout" class="input">
             </div>
             <div class="field">
-              <label class="field-label">重试次数</label>
+              <label class="field-label">查询重试次数（发帖超时不自动重发）</label>
               <input type="number" min="0" step="1" v-model.number="config.common.retries" class="input">
             </div>
             <div class="field">
@@ -619,6 +680,7 @@ try {
         </div>
       </div>
 
+      </details>
       <div class="card">
         <div class="card-head"><h2>通用</h2></div>
         <div class="card-body">
@@ -699,7 +761,7 @@ try {
 
       <div class="input-row" style="margin: 12px 0">
         <button class="btn btn-primary" :disabled="sched.busy || !comicDir" @click="createSchedJob">
-          {{ sched.busy ? '正在打包上传…' : '创建定时任务' }}
+          {{ sched.busy ? '正在检查账号并提交…' : '创建定时任务' }}
         </button>
         <span class="hint-text">当前目录：{{ comicDir || '（未加载漫画）' }}</span>
       </div>
@@ -725,12 +787,18 @@ try {
           </span>
           <span>
             {{ schedResultText(job) }}
+            <details v-if="job.result?.rows?.length"><summary>查看明细</summary>
+              <div v-for="r in job.result.rows" :key="r.platform+r.chapter" style="overflow-wrap:anywhere">
+                {{ schedPlatformLabel(r.platform) }} · {{ r.title }} · {{ resultLabel(r) }} {{ r.message }}
+                <a v-if="/^https?:\/\//i.test(r.url || '')" :href="r.url" target="_blank" rel="noopener noreferrer">查看原帖</a>
+              </div>
+            </details>
             <span v-if="job.error" :title="job.error" class="hint-text">⚠</span>
           </span>
           <span class="prof-actions">
             <button v-if="job.status === 'pending' || job.status === 'staging' || job.status === 'uploaded'"
                     class="btn btn-ghost btn-sm" @click="schedJobAction(job, 'cancel')">取消</button>
-            <button v-if="job.status === 'failed' || job.status === 'error'"
+            <button v-if="!job.payload_cleaned && !job.unknown_submission && (job.status === 'failed' || job.status === 'error')"
                     class="btn btn-ghost btn-sm" @click="schedJobAction(job, 'retry')">重试</button>
             <button v-if="job.status !== 'running'"
                     class="btn btn-ghost btn-sm danger-text" @click="schedJobAction(job, 'delete')">删除</button>
@@ -799,7 +867,7 @@ try {
       <ul>
         <li>把 ZIP / CBZ / 7Z / RAR / 图片 / 文件夹拖入①区即可导入；也可点“选择文件夹 / 压缩包”，或在路径栏输入目录后回车（7Z/RAR 需要本机安装 7-Zip）。</li>
         <li>①区顶部的「发布平台」一排按钮就是<b>快速切换</b>本次要发到哪些平台：点平台名启用 / 停用，不用回「平台账号」页。
-          蓝色 ✓ = 已选中且已登录；橙色 ! = 已选中但缺 Cookie（点「管理账号…」补全）；灰色 + = 本次不发。
+          蓝色 ✓ = 已选中且已填 Cookie，登录状态请到「平台账号」检查。橙色 ! = 缺 Cookie 或检查未通过，灰色 + = 本次不发。
           改动立刻对「一键发布」「云端定时」生效；想长期保留，再点「平台账号」或「设置」页的「保存配置」。</li>
         <li>单张超过 10MB 的图片发布时会自动压缩；预览里显示的是缩略图，不影响上传原图。</li>
         <li>基本信息里的中文标题是各平台标题的主要来源；输入日文标题后可自动回填罗马音（可在账号页配置 AI 接口）。</li>
@@ -835,9 +903,8 @@ try {
           整包超过单次上传上限（默认 90MB，站点 CDN 会回 413）时会<b>自动分卷</b>，
           分成几个 zip 依次追加到同一个画廊，画质不变。之后是站点处理阶段，较慢属正常现象。</li>
         <li>小黑盒超过单帖上限（图文 30 / 文章 100 张）的部分，默认<b>发到首帖评论区</b>
-          （每条评论最多 9 张，可在平台卡片里改）。注意：草稿不能评论，所以「先存草稿」
-          模式下超上限的那一帖会自动改成<b>仅自己可见</b>发布（余图进评论区），
-          核对无误后到创作中心把可见性改成公开即可。</li>
+          （每条评论最多 9 张，可在平台卡片里改）。草稿超限默认拆成多份草稿。
+          只有手动选择私密续评时，超限草稿才转为仅自己可见的正式帖。</li>
         <li>发布前建议用「全文预览」检查格式与缺页；正式发布后不可撤销，小范围测试可先启用小黑盒“存草稿”。</li>
       </ul>
 
@@ -853,7 +920,7 @@ try {
           这个检查可在 e-hentai 设置里用 <code>ip_check: false</code> 关掉。</li>
         <li>「设置 → 网络」里那个备用代理只在<b>系统代理检测不到</b>时给 e-hentai 兜底，平时留空即可。
           国内平台走海外代理容易触发风控，默认不推荐。</li>
-        <li>上传失败时，程序会把原始响应存到 output/debug（如文件名含 ehentai-upload-page 的 html），可直接把文件发出来排查。</li>
+        <li>上传失败请在任务中心导出脱敏诊断包。原始网页可能带有个人信息，请勿直接分享。</li>
         <li>如果同时开了多个服务实例（例如 8970 与 8971），请关掉旧实例只留最新一个，避免新版页面配旧版后端。</li>
       </ul>
     </div>
@@ -871,7 +938,15 @@ try {
       <button class="btn btn-ghost btn-sm" @click="modal = null">✕</button>
     </div>
     <div class="modal-body">
-      <template v-if="modal.kind === 'dict'">
+      <template v-if="modal.kind === 'preflight'">
+        <p>本次没有向任何平台发布，也没有创建定时任务。请修改下列平台的账号或网络设置，或取消勾选后再试。</p>
+        <div v-for="issue in modal.issues" :key="issue.platform" style="margin-top:16px;overflow-wrap:anywhere">
+          <strong>{{ schedPlatformLabel(issue.platform) }}</strong>
+          <button class="btn btn-sm" @click="fixAccount(issue.platform)">去修改</button>
+          <p class="danger-text">{{ issue.message }}</p>
+        </div>
+      </template>
+      <template v-else-if="modal.kind === 'dict'">
         <p class="hint-text">每行一条，格式「原文=假名读音」（如 例大祭=れいたいさい）。覆盖词典能让同人专名读出正确罗马音。</p>
         <textarea class="textarea" rows="12" v-model="modal.text" placeholder="例大祭=れいたいさい&#10;紅楼夢=こうろうむ&#10;博麗=はくれい"></textarea>
       </template>
@@ -967,7 +1042,10 @@ try {
       </template>
     </div>
     <div class="modal-foot">
-      <template v-if="modal.kind === 'bililists'">
+      <template v-if="modal.kind === 'preflight'">
+        <button class="btn btn-ghost" @click="modal = null">返回调整</button>
+      </template>
+      <template v-else-if="modal.kind === 'bililists'">
         <button class="btn btn-ghost" @click="clearBiliList">不加入文集</button>
         <button class="btn btn-primary" @click="modal = null">关闭</button>
       </template>

@@ -292,6 +292,7 @@ class TestEhentaiPublisherMock(unittest.TestCase):
         eh_mod.UPLOAD_PAGE_URL = cls._orig
         eh_mod.UPLOAD_API_URL = cls._orig_api
         cls.server.shutdown()
+        cls.server.server_close()
 
     def setUp(self):
         _Handler.posts = []
@@ -773,6 +774,7 @@ class TestEhentaiPublishReallyHappens(unittest.TestCase):
         eh_mod.UPLOAD_PAGE_URL = cls._orig
         eh_mod.UPLOAD_API_URL = cls._orig_api
         cls.server.shutdown()
+        cls.server.server_close()
 
     def setUp(self):
         _UnpublishedHandler.posts = []

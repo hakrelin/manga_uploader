@@ -65,6 +65,7 @@ class TestLiveBrowserLogin(unittest.TestCase):
             if session is not None:
                 session.close(kill=True)
             server.shutdown()
+            server.server_close()
             shutil.rmtree(tmp, ignore_errors=True)
 
 

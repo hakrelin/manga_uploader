@@ -75,6 +75,51 @@ class CaptionTest(unittest.TestCase):
         )
 
 
+class MultiImageTest(unittest.TestCase):
+    """多图：1–9 张，顺序即发布顺序。"""
+
+    def _post(self, tmp: Path, count: int) -> single.SinglePost:
+        imgs = []
+        for i in range(count):
+            path = tmp / f"p{i}.png"
+            Image.new("RGB", (40, 60), (10 * i, 60, 90)).save(path)
+            imgs.append(path)
+        return single.SinglePost(image=imgs[0], images=imgs, url="https://x.com/a/status/1")
+
+    def test_chapter_keeps_image_order(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            post = self._post(Path(tmp), 3)
+            chapter = single.build_chapter(post, ["tieba", "bilibili"], workdir=Path(tmp))
+            self.assertEqual([p.name for p in chapter.pages], ["p0.png", "p1.png", "p2.png"])
+
+    def test_images_fall_back_to_single_image(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            img = _png(Path(tmp))
+            post = single.SinglePost(image=img)
+            self.assertEqual(post.images_or_default(), [img])
+
+    def test_too_many_images_is_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            post = self._post(Path(tmp), 10)
+            with self.assertRaises(ValueError) as ctx:
+                single.build_chapter(post, ["tieba"], workdir=Path(tmp))
+            self.assertIn("最多 9 张", str(ctx.exception))
+
+    def test_missing_image_in_list_is_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            post = self._post(Path(tmp), 2)
+            post.images.append(Path(tmp) / "nope.png")
+            with self.assertRaises(ValueError) as ctx:
+                single.build_chapter(post, ["tieba"], workdir=Path(tmp))
+            self.assertIn("图片不存在", str(ctx.exception))
+
+    def test_no_images_is_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            post = single.SinglePost(image=None)  # type: ignore[arg-type]
+            with self.assertRaises(ValueError):
+                single.build_chapter(post, ["tieba"], workdir=Path(tmp))
+
+
 class ChapterTest(unittest.TestCase):
     def test_chapter_carries_caption_for_every_platform(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -160,6 +205,76 @@ class TiebaPartialMessageTest(unittest.TestCase):
         self.assertEqual(result.status, "partial")
         self.assertIn("已成功：东方", result.message)
         self.assertIn("主角组", result.message)
+
+
+class TiebaFloorModeTest(unittest.TestCase):
+    """速发时所有图放同一楼（不再首楼 1 张 + 续楼）。"""
+
+    def _publisher(self):
+        from manga_uploader.config import PlatformConfig
+        from manga_uploader.publishers.tieba import TiebaPublisher
+
+        cfg = PlatformConfig(name="tieba", cookies={"BDUSS": "x"},
+                             settings={"forum": "东方", "floor_mode": "single",
+                                       "max_pages_per_post": 9})
+        return TiebaPublisher(cfg, CommonConfig())
+
+    def test_all_pages_go_to_first_floor(self):
+        pages = [SimpleNamespace(name=f"p{i}.png") for i in range(3)]
+        cover, rest = self._publisher()._floor_plan(pages)
+        self.assertEqual([p.name for p in cover], ["p0.png", "p1.png", "p2.png"])
+        self.assertEqual(rest, [])
+
+    def test_default_mode_still_reserves_cover(self):
+        from manga_uploader.config import PlatformConfig
+        from manga_uploader.publishers.tieba import TiebaPublisher
+
+        cfg = PlatformConfig(name="tieba", cookies={"BDUSS": "x"},
+                             settings={"forum": "东方", "max_pages_per_post": 9})
+        pub = TiebaPublisher(cfg, CommonConfig())
+        pages = [SimpleNamespace(name=f"p{i}.png") for i in range(3)]
+        cover, rest = pub._floor_plan(pages)
+        self.assertEqual([p.name for p in cover], ["p0.png"])
+        self.assertEqual([[p.name for p in g] for g in rest], [["p1.png", "p2.png"]])
+
+    def test_speed_publish_forces_single_floor(self):
+        settings = single._publisher_settings("tieba", SimpleNamespace(settings={"forum": "东方"}))
+        self.assertEqual(settings.get("floor_mode"), "single")
+        self.assertEqual(settings.get("max_pages_per_post"), single.MAX_IMAGES)
+
+
+class Bilibili4100001Test(unittest.TestCase):
+    """4100001（参数错误）要自动转 JPEG 重试一次。"""
+
+    def _publisher(self):
+        from manga_uploader.config import PlatformConfig
+        from manga_uploader.publishers import bilibili as B
+
+        cfg = PlatformConfig(name="bilibili", cookies={"SESSDATA": "s", "bili_jct": "J"},
+                             settings={})
+        return B.BilibiliPublisher(cfg, CommonConfig())
+
+    def test_retry_converts_to_jpeg(self):
+        pub = self._publisher()
+        calls = []
+
+        def fake_send(url, headers, path, category):
+            calls.append(str(path))
+            if len(calls) == 1:
+                return {"code": 4100001, "message": "参数错误"}
+            return {"code": 0, "data": {"image_url": "https://i0/x.jpg",
+                                        "image_width": 40, "image_height": 60, "img_size": 1.0}}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            img = _png(Path(tmp))
+            page = SimpleNamespace(path=img, size_bytes=img.stat().st_size,
+                                   width=40, height=60, size_kb=1.0)
+            with mock.patch.object(pub, "_send_dynamic_file", side_effect=fake_send):
+                info = pub._upload_dynamic_image(page, "draw")
+
+        self.assertEqual(len(calls), 2)
+        self.assertTrue(calls[1].endswith(".jpg"))   # 第二次发的是转换后的 JPEG
+        self.assertEqual(info["img_src"], "https://i0/x.jpg")
 
 
 class BilibiliDynamicUploadTest(unittest.TestCase):

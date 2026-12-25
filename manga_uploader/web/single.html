@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>单图速发 · 漫画发布器</title>
+<title>速发 · 漫画发布器</title>
 <meta name="csrf-token" content="__CSRF_TOKEN__">
 <meta name="app-version" content="__VERSION__">
 <script>
@@ -28,8 +28,18 @@ try {
     background: var(--surface); transition: border-color .15s, background .15s;
   }
   .sp-drop.hover { border-color: var(--accent); background: var(--surface-2); }
-  .sp-drop img { max-width: 100%; max-height: 320px; border-radius: 10px; box-shadow: var(--shadow); }
   .sp-drop .sp-file { font-size: 12px; color: var(--text-dim); word-break: break-all; }
+  .sp-thumbs { display: grid; grid-template-columns: repeat(auto-fill, minmax(96px, 1fr)); gap: 10px; margin-top: 12px; }
+  .sp-thumb { position: relative; border: 1px solid var(--line); border-radius: 10px; overflow: hidden; background: var(--surface-2); }
+  .sp-thumb img { width: 100%; height: 96px; object-fit: cover; display: block; }
+  .sp-thumb .idx { position: absolute; left: 5px; top: 5px; background: rgba(0,0,0,.62); color: #fff;
+                   font-size: 11px; padding: 1px 6px; border-radius: 6px; }
+  .sp-thumb .ops { position: absolute; right: 4px; top: 4px; display: flex; gap: 3px; }
+  .sp-thumb .ops button { border: 0; border-radius: 6px; background: rgba(0,0,0,.62); color: #fff;
+                          font-size: 11px; line-height: 1; padding: 3px 5px; cursor: pointer; }
+  .sp-thumb .ops button:hover { background: rgba(0,0,0,.82); }
+  .sp-thumb.dragging { opacity: .45; }
+  .sp-thumb.drop-target { outline: 2px solid var(--accent); }
   .sp-row { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
   .sp-field { margin-bottom: 12px; }
   .sp-field label { display: block; font-size: 13px; color: var(--text-dim); margin-bottom: 5px; }
@@ -60,8 +70,8 @@ try {
 <body>
 <div class="sp-wrap">
   <div class="sp-top">
-    <h1>单图速发</h1>
-    <span class="sp-ver">一张图 + 来源链接 + 署名，一键发到贴吧 / B站动态 / 小黑盒</span>
+    <h1>速发</h1>
+    <span class="sp-ver">1–9 张图 + 来源链接 + 署名，一键发到贴吧 / B站动态 / 小黑盒</span>
     <a class="btn btn-ghost btn-sm sp-back" href="/">回主面板</a>
   </div>
 
@@ -70,12 +80,13 @@ try {
       <div class="card-head"><h2>1. 选图</h2></div>
       <div class="card-body">
         <div id="drop" class="sp-drop">
-          <div id="dropHint">把图片拖进来，或点击选择</div>
-          <img id="preview" alt="" hidden>
+          <div id="dropHint">把图片（可多张）拖进来，或点击选择</div>
           <div id="fileInfo" class="sp-file"></div>
         </div>
-        <input id="file" type="file" accept="image/*" hidden>
-        <p class="hint-text">支持 jpg / png / gif / webp；超过 10MB 或格式不支持会自动转换。</p>
+        <input id="file" type="file" accept="image/*" multiple hidden>
+        <div id="thumbs" class="sp-thumbs" hidden></div>
+        <p class="hint-text">支持 jpg / png / gif / webp，一次最多 9 张（B站动态单条上限）；
+          顺序就是发布顺序，可拖动或用 ← → 调整。超过 10MB 或格式不支持会自动转换。</p>
       </div>
     </div>
 
@@ -115,8 +126,15 @@ try {
     <div class="card-head"><h2>3. 发到哪儿</h2></div>
     <div class="card-body">
       <div id="plats" class="sp-plats"></div>
+      <details id="heyboxLogin" style="margin-top:12px">
+        <summary>更新小黑盒登录信息</summary>
+        <p class="hint-text">默认读取主面板已保存的账号。可粘贴新的整段 Cookie，仅在本页使用，关闭页面后失效。</p>
+        <input id="heyboxCookie" type="password" autocomplete="off" class="input" placeholder="小黑盒整段 Cookie（留空用已保存的账号）">
+      </details>
       <div class="sp-actions">
         <button id="publish" class="btn btn-primary">一键发布</button>
+        <a href="/?page=accounts" target="_blank" rel="noopener">前往修改账号</a>
+        <a href="/?page=history" target="_blank" rel="noopener">查看发布记录</a>
         <span id="statusText" class="hint-text"></span>
       </div>
       <div id="results" class="sp-results"></div>

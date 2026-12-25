@@ -100,6 +100,7 @@ const EXTRA_LABELS = {
 
 const NAV_ITEMS = [
   { key: "workbench", label: "工作台", icon: "◈" },
+  { key: "history", label: "任务中心", icon: "◷" },
   { key: "accounts", label: "平台账号", icon: "⇄" },
   { key: "settings", label: "设置", icon: "⚙" },
 ];
@@ -169,8 +170,13 @@ async function api(path, opts = {}) {
   }
   if (!resp.ok) {
     let msg = "HTTP " + resp.status;
-    try { const j = await resp.json(); if (j && j.error) msg = j.error; } catch (e) {}
-    throw new Error(msg);
+    const j = await resp.json().catch(() => null);
+    const error = new Error(j?.error || msg);
+    error.preflight = j?.preflight;
+    error.duplicate = j?.duplicate;
+    error.incomplete = j?.incomplete;
+    error.applied = j?.applied;
+    throw error;
   }
   const ct = resp.headers.get("content-type") || "";
   return ct.includes("application/json") ? resp.json() : resp;
@@ -189,13 +195,119 @@ createApp({
     const cards = ref([]);
     const config = reactive({ common: {}, platforms: {} });
     // 后端给的平台默认设置快照（只在“预设里没写 settings”时兜底，Cookie 不兜底）
+    const advancedDefaults = ref({});
+    function advancedKeys(card) {
+      return Object.keys(advancedDefaults.value[card.key] || {}).filter(k => card.controls?.[k]);
+    }
+    function resetPlatform(card) {
+      const target = config.platforms[card.key].settings;
+      for (const key of advancedKeys(card)) target[key] = advancedDefaults.value[card.key][key];
+      toastMsg("已恢复本平台高级设置，保存配置后生效");
+    }
     const configDefaults = { common: {}, platforms: {} };
     // 配置切换表（config.profiles.yaml 里的多套预设）
+    const historyJobs = ref([]);
+    const historyBusy = ref(false);
+    const historyFilter = ref("");
+    const visibleJobs = computed(() => historyJobs.value.map(job => ({...job, rows:job.rows.filter(
+      r => !historyFilter.value || resultLabel(r) === historyFilter.value
+    )})).filter(job => job.rows.length));
+    const historyLabels = computed(() => [...new Set(historyJobs.value.flatMap(j => j.rows.map(resultLabel)))]);
+    async function refreshHistory() {
+      historyBusy.value = true;
+      try {
+        historyJobs.value = (await api("/api/history")).jobs;
+        if (!historyLabels.value.includes(historyFilter.value)) historyFilter.value = "";
+      }
+      catch (e) { toastMsg(e.message); }
+      finally { historyBusy.value = false; }
+    }
+    watch([nav, running], (_, __, cleanup) => {
+      if (nav.value !== "history") return;
+      refreshHistory();
+      if (running.value) {
+        const timer = setInterval(() => { if (!historyBusy.value) refreshHistory(); }, 3000);
+        cleanup(() => clearInterval(timer));
+      }
+    });
+    function resultLabel(r) {
+      if (r.status === "ok" && r.draft) return "已存草稿";
+      if (r.status === "partial" && !r.unconfirmed && (r.url || r.links?.length)) return "部分成功";
+      if (r.status === "ok" && r.platform === "zaimanhua") return "已提交审核";
+      return {ok:"成功", pending:"尚未提交", partial:"待核实", failed:"失败", skipped:"跳过"}[r.status] || r.status;
+    }
+    async function downloadDiagnostics() {
+      try {
+        const response = await api("/api/diagnostics");
+        const a = document.createElement("a");
+        a.href = URL.createObjectURL(await response.blob());
+        a.download = "diagnostics.zip";
+        a.click();
+        setTimeout(() => URL.revokeObjectURL(a.href), 30000);
+      } catch (e) { toastMsg(e.message); }
+    }
+    function resetAdvanced() {
+      if (!window.confirm("恢复图片压缩、超时、重试和间隔的默认值？保存配置后生效。")) return;
+      Object.assign(config.common, {max_width:2400, max_height:0, max_bytes_mb:10, quality:88,
+        timeout:30, retries:3, interval_seconds:0});
+    }
+    async function submitLocal(pub, form) {
+      try {
+        await api("/api/publish", form ? {method:"POST", body:form} :
+          {method:"POST", json:true, body:JSON.stringify(pub)});
+      } catch (e) {
+        if (e.applied) await loadComic();
+        if (e.incomplete && !pub.allow_incomplete) {
+          if (!window.confirm(e.message + "\n仍要沿用自动生成的内容提交吗？取消可返回修改。")) return false;
+          return submitLocal({...pub, allow_incomplete:true});
+        }
+        if (!e.duplicate) throw e;
+        if (!window.confirm(e.message + "\n仍要重复提交吗？")) return false;
+        await api("/api/publish", {method:"POST", json:true,
+          body:JSON.stringify({...pub, allow_duplicate:true})});
+      }
+      return true;
+    }
+    async function retryItem(job, row) {
+      const cfg = payload([row.platform]);
+      if (!cfg.platforms[row.platform]) { toastMsg("请先配置平台账号"); return; }
+      cfg.platforms[row.platform].enabled = true;
+      if (!window.confirm(row.resume_comments
+          ? "请先核对原帖和当前账号。仅补发失败的评论，主帖不会重发。继续吗？"
+          : "仅使用当前账号重试 " + schedPlatformLabel(row.platform) + " · " +
+            row.title + "？将重新读取原目录，其他项目不会提交。")) return;
+      busy.value = true;
+      try {
+        if (job.single) {
+          await api("/api/retry-single", {method:"POST", json:true, body:JSON.stringify({
+            id:job.id, platform:row.platform, config:cfg})});
+          await refreshHistory();
+        } else if (await submitLocal({dir:job.source, chapters:[row.chapter], config:cfg, retry_id:job.id})) {
+          running.value = true;
+          toastMsg("已开始单项重试");
+        }
+      } catch (e) { if (!showPreflight(e)) window.alert(e.message); }
+      finally { busy.value = false; }
+    }
     const profiles = ref([]);
     const activeProfile = ref("");
     const quickProfile = ref("");
     const newProfileName = ref("");
     const statuses = reactive({});
+    const checkingPublish = ref(false);
+    function showPreflight(error) {
+      if (!error.preflight?.length) return false;
+      for (const issue of error.preflight) setStatus(issue.platform, false, issue.message);
+      modal.value = { kind: "preflight", title: "发布前检查未通过", issues: error.preflight };
+      return true;
+    }
+    const pendingFix = new Set();
+    function fixAccount(key) {
+      pendingFix.add(key);
+      modal.value = null;
+      schedOpen.value = false;
+      openAccount(key);
+    }
     const expanded = reactive({});
     // 「浏览器登录」：检测到 Cookie 过期时是否自动打开浏览器去登录（可在平台账号页关掉）
     const autoBrowserLogin = ref(true);
@@ -279,6 +391,7 @@ createApp({
     let staffReady = false; // 预览至少成功渲染过一次才允许生成
 
     const logLines = ref([]);
+    const publishIssues = ref([]);
     const logBox = ref(null);
     const logOpen = ref(false);
     const logNew = ref(0);
@@ -319,7 +432,7 @@ createApp({
       schedPersist();
       schedOpen.value = true;
       const picks = {};
-      cards.value.forEach((c) => { if (connected(c)) picks[c.key] = true; });
+      cards.value.forEach((c) => { if (quickTargets.value[c.key]) picks[c.key] = true; });
       sched.platforms = picks;
       sched.allCh = true;
       sched.chapters = {};
@@ -371,15 +484,33 @@ createApp({
       sched.busy = true;
       sched.error = "";
       try {
-        await saveContentMeta();
         const chapters = sched.allCh ? null : schedChapterNames();
+        if (chapters && !chapters.length) throw new Error("请至少选择一个章节");
+        const { fd, hasEdits } = buildEditsRequest({ dir: comicDir.value.trim() });
+        const cloudConfig = payload(names);
+        if (hasEdits) {
+          if (!window.confirm("有尚未应用的页面修改。是否先保存到本地，再按当前顺序创建定时任务？")) return;
+          await api("/api/apply", { method: "POST", body: fd });
+        }
+        await saveContentMeta();
+        if (hasEdits) {
+          await loadComic();
+          if (!summary.value) throw new Error("重新加载失败，请检查漫画目录");
+        }
+        const plan = {dir:comicDir.value.trim(),config:cloudConfig,platforms:names,chapters};
+        const report = await inspectPublication(plan);
+        if (report.issues.length) throw new Error(report.issues.join("\n"));
+        if (!window.confirm(reviewText(report) + "\n\n确认创建定时任务？\n" +
+            new Date(atMs).toLocaleString() + "\n目标服务器 " + sched.server)) return;
         const r = await api("/api/remote-schedule", {
           method: "POST", json: true,
           body: JSON.stringify({
             server: sched.server,
             token: sched.token,
             dir: comicDir.value.trim(),
-            config: payload(),
+            config: cloudConfig,
+            allow_duplicate: !!report.duplicates.length,
+            marker:report.marker, accounts:report.accounts,
             platforms: names,
             chapters,
             // 用绝对时间戳（秒）提交：不受服务器/本机时区差异影响
@@ -394,6 +525,7 @@ createApp({
         await refreshSchedJobs();
       } catch (e) {
         sched.error = e.message;
+        if (showPreflight(e)) return;
         toastMsg("云端定时提交失败：" + e.message);
       } finally {
         sched.busy = false;
@@ -415,6 +547,7 @@ createApp({
       }
     }
     function schedStatusBadge(job) {
+      if (job.status === "done" && job.result?.counts?.partial) return "待核实";
       const map = { pending: "待发布", running: "发布中", done: "已完成", failed: "失败", error: "错误", canceled: "已取消", staging: "待上传", uploaded: "已上传" };
       return map[job.status] || job.status;
     }
@@ -676,8 +809,7 @@ createApp({
       if (!missing.length) text = "本次会发到：" + ready.map(platShort).join("、");
       else if (!ready.length) text = "已选中 " + missingText + "，但还缺 Cookie，点「管理账号…」补全后才能发出去";
       else {
-        text = "本次会发到：" + ready.map(platShort).join("、")
-          + "；" + missingText + " 还缺 Cookie，补全后才会一起发";
+        text = missingText + " 还缺 Cookie，请补全或取消勾选后再发布";
       }
       // 顺便提示“账号已配好但本次没勾”的平台，避免以为账号丢了
       const idle = cards.value.filter((c) => !quickTargets.value[c.key] && connectedReady(c));
@@ -698,9 +830,12 @@ createApp({
           ? card.label + " 还没填 " + missing.join("/") + "：点一下选中它，再去「平台账号」补 Cookie"
           : "点一下把 " + card.label + " 加进本次发布（账号已配好）";
       }
-      if (connected(card)) return "已启用且已登录，点一下本次不发这个平台";
+      if (connected(card)) return platStatus(card) + "，点一下本次不发这个平台";
       return "已启用，但缺少 " + (missing.join("/") || "必需 Cookie")
         + "，点「管理账号…」补全后才能发布";
+    }
+    function quickWarning(card) {
+      return !connected(card) || (card.key === "xiaoheihe" && statuses.xiaoheihe?.[0]?.ok === false);
     }
     function toggleQuickPlatform(card) {
       const p = config.platforms[card.key];
@@ -746,6 +881,7 @@ createApp({
     }
 
     function startPublishUi() {
+      publishIssues.value = [];
       running.value = true;
       pubProgress.active = true;
       pubProgress.cur = { platform: "", label: "", stage: "", done: 0, total: 0, unit: "", message: "" };
@@ -763,7 +899,7 @@ createApp({
       if (pubDoneTimer) clearTimeout(pubDoneTimer);
       pubDoneTimer = setTimeout(() => { pubProgress.active = false; }, 8000);
       // 发完复查一次这几个平台：登录态失效的话会自动打开浏览器登录
-      const targets = lastPublishTargets.slice();
+      const targets = lastPublishTargets.filter(k => publishIssues.value.some(r => r.platform === k && looksLikeLoginProblem(r.message)));
       lastPublishTargets = [];
       if (targets.length && autoBrowserLogin.value) {
         setTimeout(() => { runCheck(targets); }, 1000);
@@ -772,6 +908,12 @@ createApp({
 
     function handleLogEvent(d) {
       if (!d || typeof d.seq !== "number") return;
+      if (Array.isArray(d.publish_issues)) {
+        publishIssues.value = d.publish_issues;
+        if (running.value && d.publish_issues.some(i => i.platform === "xiaoheihe" && /请重新登录|请先登录|登录失效/.test(i.message))) {
+          setStatus("xiaoheihe", false, "登录失效，请重新登录小黑盒");
+        }
+      }
       // 结构化进度事件：只驱动进度条，不塞进日志抽屉
       if (d.progress && typeof d.progress === "object") {
         const p = d.progress;
@@ -807,7 +949,7 @@ createApp({
       if (!p) return null;
       if (!p.settings) p.settings = {};
       if (p.settings.publish_mode === undefined) p.settings.publish_mode = "auto";
-      if (p.settings.publish_draft === undefined) p.settings.publish_draft = false;
+      if (p.settings.publish_draft === undefined) p.settings.publish_draft = true;
       return p.settings;
     });
 
@@ -824,7 +966,12 @@ createApp({
     }
 
     function platStatus(card) {
-      if (connected(card)) return "已连接";
+      if (connected(card)) {
+        const check = statuses[card.key]?.find(s => !s.network);
+        if (!check) return "已填 Cookie，待检查";
+        if (check.ok) return card.key === "xiaoheihe" ? "上传权限已验证" : "登录已验证";
+        return looksLikeLoginProblem(check.message) ? "需要重新登录" : "检查未通过";
+      }
       const p = config.platforms[card.key];
       // 填了 Cookie 却没开「启用此平台」：一键发布不会发它，最容易误判成“发了但没发出去”
       if (p && !p.enabled && hasCookies(card)) return "已填 Cookie，未启用（不会发布）";
@@ -858,6 +1005,9 @@ createApp({
     }
     function extraLabel(k) { return EXTRA_LABELS[k] || k; }
 
+    function setNetworkStatus(key, ok, message) {
+      statuses[key] = [...(statuses[key] || []).filter(s => !s.network), {network:true, ok, message}];
+    }
     function setStatus(key, ok, message) {
       statuses[key] = [{ ok, message }];
     }
@@ -870,6 +1020,7 @@ createApp({
         version.value = st.version || "";
         note.value = st.note || "";
         cards.value = st.cards || [];
+        advancedDefaults.value = st.advanced_defaults || {};
         captureConfigDefaults(st.config);
         applyConfigPayload(st.config);
         running.value = !!st.running;
@@ -895,6 +1046,18 @@ createApp({
     // 语义：**整套替换**。预设是完整快照，里面没写的平台 / 空 Cookie 一律按空处理。
     // 以前这里是“合并”（页面里已有的平台/Cookie 保留），结果是切到 B 以后页面
     // 还挂着 A 的贴吧 BDUSS，随后一保存就把 A 的号写进了 B —— 两套配置互相串号。
+    let savedAccounts = {};
+    function accountSnapshot(key) {
+      const p = config.platforms[key] || {};
+      return JSON.stringify([p.cookies, p.settings]);
+    }
+    const singleKeys = ["tieba", "xiaoheihe", "bilibili"];
+    function rememberAccounts() {
+      savedAccounts = Object.fromEntries(singleKeys.map(k => [k, accountSnapshot(k)]));
+    }
+    for (const key of Object.keys(PLAT_LABELS)) {
+      watch(() => accountSnapshot(key), () => { delete statuses[key]; }, {flush:"sync"});
+    }
     function applyConfigPayload(cfg) {
       const c = cfg || {};
       Object.keys(config.common).forEach((k) => delete config.common[k]);
@@ -920,6 +1083,7 @@ createApp({
               settings: Object.assign({}, defaults.settings || {}),
             };
       });
+      rememberAccounts();
     }
 
     // ---------------- 配置切换表 ----------------
@@ -1120,9 +1284,10 @@ createApp({
 
     // ---------------- 保存配置 ----------------
 
-    function payload() {
+    function payload(only) {
       const out = { common: Object.assign({}, config.common), platforms: {} };
       for (const [k, v] of Object.entries(config.platforms)) {
+        if (only && !only.includes(k)) continue;
         out.platforms[k] = {
           enabled: !!v.enabled,
           cookies: Object.assign({}, v.cookies),
@@ -1132,15 +1297,42 @@ createApp({
       return out;
     }
 
+    async function openSingle() {
+      const url = "/single.html?targets=" + encodeURIComponent(Object.keys(quickTargets.value)
+        .filter(k => quickTargets.value[k]).join(","));
+      if (singleKeys.every(k => savedAccounts[k] === accountSnapshot(k))) {
+        window.open(url, "_blank", "noopener");
+        return;
+      }
+      if (!window.confirm("速发相关账号或设置已修改。速发读取已保存的配置，是否保存当前配置并打开速发？")) return;
+      const tab = window.open("about:blank", "_blank");
+      if (tab) tab.opener = null;
+      if (!(await saveConfig())) {
+        if (tab) tab.close();
+        return;
+      }
+      if (tab) tab.location.replace(url);
+      else toastMsg("配置已保存，请允许弹窗后再点速发");
+    }
+
     async function saveConfig() {
       busy.value = true;
       try {
+        const snapshot = Object.fromEntries(singleKeys.map(k => [k, accountSnapshot(k)]));
         const r = await api("/api/config", { method: "POST", json: true, body: JSON.stringify({ config: payload() }) });
+        savedAccounts = snapshot;
         const prof = (r && r.profile) ? r.profile : "";
         toastMsg(prof ? `已保存配置，并同步到配置预设「${prof}」` : "已保存配置");
-        if (prof) await loadProfiles(); // 预设的更新时间会变，刷新列表
+        if (prof) await loadProfiles();
+        if (pendingFix.size) {
+          const names = [...pendingFix];
+          pendingFix.clear();
+          await runCheck(names, false);
+        }
+        return true;
       } catch (e) {
         toastMsg("保存失败：" + e.message);
+        return false;
       } finally {
         busy.value = false;
       }
@@ -1151,6 +1343,7 @@ createApp({
     function openAccount(key) {
       expanded[key] = true;
       nav.value = "accounts";
+      nextTick(() => document.getElementById("account-" + key)?.scrollIntoView({block:"center"}));
     }
     function toggleExpand(key) {
       expanded[key] = !expanded[key];
@@ -1160,14 +1353,21 @@ createApp({
     function checkOne(key) { runCheck([key]); }
     function checkAll() { runCheck(null); }
 
-    async function runCheck(names) {
+    async function runCheck(names, allowLogin = true) {
       busy.value = true;
+      const before = Object.fromEntries(cards.value.map(c => [c.key, accountSnapshot(c.key)]));
+      const checkingHeybox = !names || names.includes("xiaoheihe");
+      if (checkingHeybox) delete statuses.xiaoheihe;
       try {
+        const checkConfig = payload();
+        for (const key of names || []) if (checkConfig.platforms[key]) checkConfig.platforms[key].enabled = true;
         const r = await api("/api/check", {
           method: "POST", json: true,
-          body: JSON.stringify({ config: payload(), platforms: names || undefined }),
+          body: JSON.stringify({ config: checkConfig, platforms: names || undefined }),
         });
-        const checked = (r.results || []).map((res) => {
+        const checked = (r.results || []).filter(res =>
+          before[res.platform] === accountSnapshot(res.platform)
+        ).map((res) => {
           setStatus(res.platform, res.ok, res.message);
           return res;
         });
@@ -1175,7 +1375,7 @@ createApp({
         const tried = new Set();
         checked.forEach((res) => {
           if (res.ok || tried.has(res.platform)) return;
-          if (!autoBrowserLogin.value || !browserLoginSupported(res.platform)) return;
+          if (!allowLogin || !autoBrowserLogin.value || !browserLoginSupported(res.platform)) return;
           if (!looksLikeLoginProblem(res.message)) return;
           tried.add(res.platform);
           browserLogin(cardOf(res.platform), {
@@ -1197,7 +1397,7 @@ createApp({
     // ---------------- 浏览器登录（打开真实浏览器 → 自动抓 Cookie） ----------------
 
     const LOGIN_PROBLEM_PATTERNS = [
-      /过期/, /请先登录/, /未登录/, /登录失效/, /登录已失效/,
+      /过期/, /请先登录/, /请重新登录/, /未登录/, /登录失效/, /登录已失效/,
       /缺少 Cookie/, /Cookie 无效/, /token 无效/,
     ];
 
@@ -1307,7 +1507,12 @@ createApp({
         names.push(name);
       }
       if (!names.length) return;
-      setStatus(key, true, "已通过浏览器登录自动获取 Cookie（" + names.join("/") + "）");
+      if (savedAccounts[key]) {
+        const [cookiesBefore, settingsBefore] = JSON.parse(savedAccounts[key]);
+        savedAccounts[key] = JSON.stringify([{...cookiesBefore, ...cookies}, settingsBefore]);
+      }
+      pendingFix.delete(key);
+      runCheck([key], false);
       const where = savedProfile
         ? `（config.yaml 与配置预设「${savedProfile}」都已更新）`
         : "（已保存到 config.yaml）";
@@ -1443,10 +1648,10 @@ createApp({
         const via = r.proxy ? `（${r.proxy}）` : "（直连）";
         if (r.blocked) {
           toastMsg(`⚠ 出口 IP ${r.ip || "未知"} 在${where}${via}，请使用欧美 IP 上传`);
-          setStatus(key, false, `出口 IP 在${where}，请换欧美节点`);
+          setNetworkStatus(key, false, `出口 IP 在${where}，请换欧美节点`);
         } else {
           toastMsg(`出口 IP：${r.ip || "未知"} ${where}${via}`);
-          setStatus(key, true, `出口 IP：${r.ip || "未知"} ${where}`);
+          setNetworkStatus(key, true, `出口 IP：${r.ip || "未知"} ${where}`);
         }
       } catch (e) {
         toastMsg("检测出口 IP 失败：" + e.message);
@@ -1820,7 +2025,7 @@ createApp({
       const pages = (ch.pages || []).map((name) => {
         const m = meta[name];
         if (m && m.blob) {
-          const ref = "u" + uploads.length;
+          const ref = "u" + previewChapters.value.indexOf(ch) + "_" + uploads.length;
           uploads.push([ref, m.blob, name]);
           return { set: name, upload: ref };
         }
@@ -1869,61 +2074,69 @@ createApp({
       }
     }
 
+    async function inspectPublication(base, form) {
+      const report = await api("/api/preflight", form ? {method:"POST", body:form} :
+        {method:"POST", json:true, body:JSON.stringify(base)});
+      for (const check of report.checks) setStatus(check.platform, check.ok, check.message);
+      return report;
+    }
+    function reviewText(report) {
+      const s = report.stats;
+      const mb = n => n < 1048576 ? Math.ceil(n/1024) + " KB" : (n / 1048576).toFixed(2) + " MB";
+      const lines = [
+        report.titles.slice(0,3).join("、") + (report.titles.length > 3 ? " 等" : ""),
+        report.titles.length + " 章 · " + s.pages + " 张 · " + s.formats.join("/") + " · " + mb(s.bytes),
+        "最长边 " + s.longest + " px，最大单图 " + mb(s.largest),
+      ];
+      if (s.resize || s.compress) lines.push("超过通用尺寸限制 " + s.resize + " 张，超过大小限制 " + s.compress + " 张，按平台规则处理。");
+      for (const check of report.checks) {
+        const identity = report.accounts?.[check.platform];
+        lines.push([...new Set([schedPlatformLabel(check.platform),check.route,identity,check.message].filter(Boolean))].join(" · "));
+      }
+      if (report.issues.length) lines.push("请核对自动生成的内容\n" + report.issues.slice(0,5).join("\n"));
+      if (report.duplicates.length) lines.push("注意，以下图片已有投稿记录，继续可能重复发布\n" + report.duplicates.slice(0,5).join("\n"));
+      if (Object.keys(report.stale || {}).length) lines.push(staleAccountsText(report.stale));
+      return lines.join("\n");
+    }
     async function publish() {
+      if (busy.value || running.value) return;
       if (!comicDir.value.trim()) { toastMsg("请先加载漫画目录"); return; }
-      const targets = cards.value.filter(connected).map((c) => c.key);
-      const names = targets.map((k) => platShort(cardOf(k)));
-      if (!names.length) { toastMsg("没有已连接的平台，请先到「平台账号」配置 Cookie"); return; }
-      // 先把当前编辑内容落盘，保证发布的标题/正文与预览一致
+      const configSnapshot = payload();
+      const targets = cards.value.filter(c => configSnapshot.platforms[c.key]?.enabled).map(c => c.key);
+      if (!targets.length) { toastMsg("请先选择发布平台"); return; }
+      const pub = {dir:comicDir.value.trim(), config:configSnapshot, platforms:targets};
+      const snapshot = () => JSON.stringify([comicDir.value.trim(), payload(), metaBook(), platformOverridesPayload()]);
+      const before = snapshot();
+      busy.value = checkingPublish.value = true;
       try {
         await saveContentMeta();
-      } catch (e) {
-        toastMsg("保存内容失败：" + e.message);
-        return;
-      }
-      // 发布前把“这次会用哪个账号”摆出来，避免又出现“填的是 A、发出去是 B”
-      let accountText = "";
-      let staleDiff = {};
-      try {
-        const acc = await api("/api/accounts", {
-          method: "POST", json: true,
-          body: JSON.stringify({
-            config: payload(),
-            platforms: cards.value.filter(connected).map((c) => c.key),
-          }),
-        });
-        accountText = Object.keys(acc.accounts || {})
-          .map((k) => schedPlatformLabel(k) + "=" + acc.accounts[k]).join("；");
-        staleDiff = acc.stale || {};
-      } catch (e) { accountText = ""; }
-      const staleText = staleAccountsText(staleDiff);
-      const disabledText = disabledWithCookiesText(targets);
-      if (!window.confirm(
-        "确认【立即发布】到：" + names.join("、") + "？\n\n" +
-        (accountText ? "使用账号：" + accountText + "\n\n" : "") +
-        (staleText ? staleText + "\n\n" : "") +
-        (disabledText ? disabledText + "\n\n" : "") +
-        "「一键发布」是马上发出去，不做定时；要定时请用右上角「⏱ 云端定时」。\n发布后不可撤销。"
-      )) return;
-      busy.value = true;
-      try {
-        const pub = { dir: comicDir.value.trim(), config: payload() };
-        const { fd, hasEdits } = buildEditsRequest(pub);
+        const {fd,hasEdits} = buildEditsRequest(pub);
+        const report = await inspectPublication(pub, hasEdits ? fd : null);
+        if (snapshot() !== before) throw new Error("配置或漫画信息已变化，请重新检查。");
+        const warning = disabledWithCookiesText(targets);
+        const mode = targets.includes("xiaoheihe") && configSnapshot.platforms.xiaoheihe.settings.publish_draft
+          ? (configSnapshot.platforms.xiaoheihe.settings.overflow_mode === "private_comment"
+             ? "小黑盒超限时会改为私密正式帖。" : "小黑盒将保存为草稿。") : "";
+        if (!window.confirm([reviewText(report),mode,warning,
+          "确认立即提交以上内容？取消可返回修改。"].filter(Boolean).join("\n\n"))) return;
+        Object.assign(pub,{marker:report.marker, accounts:report.accounts, allow_duplicate:!!report.duplicates.length,
+          allow_incomplete:!!report.issues.length});
         if (hasEdits) {
-          // 页面编辑随发布一次性提交：payload 里带 edits，后端先物化再发布
-          await api("/api/publish", { method: "POST", body: fd });
-        } else {
-          await api("/api/publish", {
-            method: "POST", json: true,
-            body: JSON.stringify(pub),
-          });
+          const body = JSON.parse(fd.get("payload"));
+          fd.set("payload", JSON.stringify({...body,...pub}));
         }
+        if (!(await submitLocal(pub,hasEdits ? fd : null))) return;
         running.value = true;
-        lastPublishTargets = targets.slice(); // 发完复查用（登录失效就自动开浏览器登录）
+        if (hasEdits) previewChapters.value.forEach(ch => {
+          for (const m of Object.values(ch._pageMeta || {})) if (m.url) URL.revokeObjectURL(m.url);
+          ch._pageMeta = {}; ch._dirty = false;
+        });
+        lastPublishTargets = targets.slice();
         nav.value = "workbench";
       } catch (e) {
-        toastMsg("发布失败：" + e.message);
+        if (!showPreflight(e)) window.alert("发布未完成。\n" + e.message);
       } finally {
+        checkingPublish.value = false;
         busy.value = false;
       }
     }
@@ -2703,8 +2916,8 @@ createApp({
           if (!only) { toastMsg("Cookie 内容为空"); return; }
           p.cookie = only;
           // 顺带解析 heybox_id（可选，便于诊断）
-          if (parsed.heybox_id && !("heybox_id" in p)) p.heybox_id = parsed.heybox_id;
-          toastMsg("已保存小黑盒整段 Cookie（长度 " + only.length + "）");
+          p.heybox_id = parsed.heybox_id || "";
+          toastMsg("已填入小黑盒 Cookie，请保存配置后使用速发");
           modal.value = null;
           return;
         }
@@ -2761,6 +2974,7 @@ createApp({
       loadProfiles();
       loadAi();
       connectLog();
+      if (nav.value === "history") refreshHistory();
       // 漫画信息变化 → 自动组合各平台发布内容并回填罗马音（本地引擎）。
       // 只监听“源字段”；代码回填 *_en 不会再次触发，避免循环请求。
       ["event", "author", "circle", "group", "title", "title_jp",
@@ -2773,6 +2987,7 @@ createApp({
     });
 
     return {
+      advancedKeys, resetPlatform, historyJobs, historyBusy, historyFilter, visibleJobs, historyLabels, refreshHistory, retryItem, resultLabel, downloadDiagnostics, resetAdvanced,
       nav, navItems, version, note, running, busy, cards, config, statuses, expanded,
       profiles, activeProfile, quickProfile, newProfileName,
       loadProfiles, saveProfileAs, saveToActiveProfile, switchProfile, renameProfile, deleteProfile,
@@ -2793,17 +3008,18 @@ createApp({
       fillStaffTemplate,
       resetPick, saveMeta,
       logLines, logBox, logOpen, logNew, clearLog, toast, modal, helpOpen, lanAddr,
+      publishIssues, looksLikeLoginProblem, checkingPublish, fixAccount,
       theme, themeLabel, themeIcon, cycleTheme,
       aiForm, aiStatus, aiSave, aiTest, dictOpen,
       PLAT_LABELS, pageUrl, META_EXTRA, META_EXTRA_EXTRA, PLATFORM_CONTENT_SCHEMA, platformContent,
       SOURCE_CHOICES, CATE_OPTIONS,
       markPlatformTouched, platformDrift, regeneratePlatformContent,
       anyUnconfigured, publishTargetsText, xhSettings,
-      quickTargets, quickPlatHint, quickChipTitle, toggleQuickPlatform,
+      quickTargets, quickPlatHint, quickChipTitle, quickWarning, toggleQuickPlatform,
       pubProgress, pubChips, pubPercent, stageLabel,
       progressNum, fmtMb,
       platShort, platStatus, connected, extrasOf, extraLabel, staleAccountsText,
-      saveConfig, openAccount, toggleExpand, openLogin,
+      saveConfig, openSingle, openAccount, toggleExpand, openLogin,
       checkOne, checkAll, pasteCookie, qrLogin, detectProxy, checkExitIp,
       systemProxyUrl, autoProxyText, loadSystemProxy,
       browserLogin, browserLoginStop, autoBrowserLogin, setAutoBrowserLogin,

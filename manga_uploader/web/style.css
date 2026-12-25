@@ -1797,3 +1797,14 @@ html, body {
 .sched-plat {
   overflow-wrap: anywhere;
 }
+
+.history-entry { display:grid; grid-template-columns:minmax(5em,auto) 1fr auto; gap:12px; align-items:center; padding:12px 0; overflow-wrap:anywhere; }
+.history-entry + .history-entry { border-top:1px solid var(--border, currentColor); }
+.advanced-options summary { cursor:pointer; padding:14px 0; font-weight:600; }
+.advanced-options > button { margin-bottom:14px; }
+@media (max-width:640px) { .history-entry { grid-template-columns:1fr; gap:5px; } }
+
+.receipt-status[data-state="成功"] { color:var(--ok); }
+.receipt-status[data-state="已存草稿"], .receipt-status[data-state="上传中"] { color:var(--accent); }
+.receipt-status[data-state="部分成功"], .receipt-status[data-state="待核实"] { color:var(--warn); }
+.receipt-status[data-state="失败"] { color:var(--danger); }

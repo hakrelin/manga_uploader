@@ -396,6 +396,9 @@ class BrowserLoginSession:
         if kill and self.proc is not None and self.proc.poll() is None:
             try:
                 self.proc.terminate()
+                self.proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                self.log.warning("登录浏览器仍在退出，请稍后再试")
             except OSError:  # pragma: no cover
                 pass
         self.proc = None

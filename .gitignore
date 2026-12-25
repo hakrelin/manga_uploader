@@ -8,6 +8,7 @@ config.profiles.yaml
 
 # 运行产物
 output/
+.update_backups/
 report-*.json
 
 # 虚拟环境

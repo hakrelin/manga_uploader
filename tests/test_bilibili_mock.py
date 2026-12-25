@@ -231,6 +231,7 @@ class TestBilibiliPublisherMock(unittest.TestCase):
                 value,
             )
         cls.server.shutdown()
+        cls.server.server_close()
 
     def setUp(self):
         _Handler.requests_log = []

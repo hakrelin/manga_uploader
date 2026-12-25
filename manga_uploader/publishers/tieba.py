@@ -24,6 +24,9 @@ info.need_vcode=1 时才需要人机验证（滑动验证码，需用户在浏�
 
 from __future__ import annotations
 
+from ..http_client import HttpError
+from ..upload_progress import before_submit, cached_upload
+
 import hashlib
 import json
 import mimetypes
@@ -226,9 +229,17 @@ class TiebaPublisher(BasePublisher):
         return max(1, min(9, int(self.cfg.get("max_pages_per_post", 9))))
 
     def _floor_plan(self, pages: list) -> tuple[list, list[list]]:
-        """分楼：第一楼只放封面（第一张），其余页面每楼最多 max_pages_per_post 张。"""
+        """分楼。
+
+        - 默认（整本发布）：第一楼只放封面（第一张），其余页面每楼最多 max_pages_per_post 张；
+        - floor_mode=single（速发）：全部图放在同一楼（每楼仍受 max_pages_per_post 限制，
+          9 张以内正好一楼放完，不会再拆成「首楼 1 张 + 续楼」）。
+        """
         if not pages:
             return [], []
+        if str(self.cfg.get("floor_mode") or "").strip().lower() in ("single", "one", "same"):
+            first = pages[: self.max_pages_per_post]
+            return first, chunk_list(pages[self.max_pages_per_post:], self.max_pages_per_post)
         cover = pages[:1]
         rest = pages[1:]
         return cover, chunk_list(rest, self.max_pages_per_post)
@@ -554,7 +565,7 @@ class TiebaPublisher(BasePublisher):
             payload = self._json_of(resp)
         except ValueError as exc:
             self.http._dump(resp, tag=tag)
-            raise PublisherError(f"贴吧{kind}失败，响应不是 JSON：{resp.text[:200]}") from exc
+            raise PublisherError(f"提交结果待核实，贴吧{kind}响应不是 JSON：{resp.text[:200]}") from exc
         data = payload.get("data") if isinstance(payload.get("data"), dict) else payload
         nested_error = data.get("error_code") if isinstance(data, dict) else None
         # 错误响应经常是 data={} 而 error_code 在顶层，两层都看
@@ -595,7 +606,7 @@ class TiebaPublisher(BasePublisher):
         )
         if not (tid or pid):
             self.http._dump(resp, tag=tag)
-            raise PublisherError(f"贴吧{kind}成功但响应中没有帖子编号：{resp.text[:200]}")
+            raise PublisherError(f"提交结果待核实，贴吧{kind}成功但响应中没有帖子编号：{resp.text[:200]}")
         return {"tid": tid, "pid": pid}
 
     def _submit_post(
@@ -654,7 +665,7 @@ class TiebaPublisher(BasePublisher):
         }
         result = self._submit_post(THREAD_ADD_URL, data, headers, "tieba-thread", "发帖", forum)
         if not result["tid"]:
-            raise PublisherError(f"贴吧发帖成功但未返回 tid：{result}")
+            raise PublisherError(f"提交结果待核实，贴吧发帖成功但未返回 tid：{result}")
         return result["tid"]
 
     def _reply_post(self, forum: str, fid: str, tbs: str, tid: str, content: str) -> str:
@@ -724,7 +735,7 @@ class TiebaPublisher(BasePublisher):
                     self.log.info(
                         "上传图片 %s（%s，第 %d/%d 组）", page.path.name, forum, index, len(groups)
                     )
-                    images.append(self._upload_image(page, tbs, forum))
+                    images.append(cached_upload(page, forum, lambda: self._upload_image(page, tbs, forum)))
                     page_done += 1
                     self.progress(
                         "upload",
@@ -741,6 +752,7 @@ class TiebaPublisher(BasePublisher):
 
                 title = composer.platform_title(chapter, self.key)
                 if thread_tid is None:
+                    before_submit()
                     thread_tid = self._post_thread(forum, fid, tbs, title[:80], content)
                     url = f"https://tieba.baidu.com/p/{thread_tid}"
                     published.append(url)
@@ -753,7 +765,7 @@ class TiebaPublisher(BasePublisher):
                 self.log.error("%s 第 %d 组需要验证码：%s", forum, index, exc)
                 captcha = True
                 break  # 验证码需人工处理，停止该吧后续组避免反复触发
-            except PublisherError as exc:
+            except (PublisherError, HttpError) as exc:
                 errors.append(f"第 {index} 楼：{exc}")
                 self.log.error("%s 第 %d 组发帖失败：%s", forum, index, exc)
                 if thread_tid is None:

@@ -8,6 +8,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Optional
 
+from .history import Journal, inspect_chapters, previous, recent
 from .comic import load_chapters
 from .config import AppConfig
 from .models import Chapter, CheckResult, PublishResult
@@ -32,6 +33,7 @@ class Runner:
     def __init__(self, app: AppConfig):
         self.app = app
         self.log = get_logger("runner")
+        self.routes = {}
 
     def output_dir(self) -> Path:
         path = Path(self.app.common.output_dir)
@@ -90,7 +92,7 @@ class Runner:
                     raise PublisherError(f"未知平台：{name}，支持：{', '.join(PLATFORM_CLASSES)}")
                 cfg = self.app.platforms.get(name)
                 result.append((name, bool(cfg and cfg.enabled)))
-            return result
+            return list(dict.fromkeys(result))
         return [
             (name, bool(cfg and cfg.enabled))
             for name, cfg in self.app.platforms.items()
@@ -105,12 +107,44 @@ class Runner:
             if not enabled:
                 results.append(CheckResult(name, False, "未在 config.yaml 中启用"))
                 continue
+            publisher = None
             try:
                 publisher = self.make_publisher(name)
                 results.append(publisher.check())
+                if getattr(publisher, "http", None):
+                    self.routes[name] = "代理" if publisher.http.active_proxy else "直连"
             except Exception as exc:
                 results.append(CheckResult(name, False, f"检查过程出错：{exc}"))
+            finally:
+                if getattr(publisher, "http", None):
+                    publisher.http.close()
         return results
+
+    def preflight(self, names: list[str], *, summary=None, single=False) -> list[CheckResult]:
+        """只检查本次目标，所有平台检查完后再决定是否开始上传。"""
+        if not names:
+            raise PublisherError("请至少选择一个平台")
+        checks = {r.platform: r for r in self.check(names)}
+        failures = []
+        for key in names:
+            result = checks.get(key) or CheckResult(key, False, "未收到登录检查结果，请重试")
+            if single and result.ok:
+                from .single import platform_ready
+                ready, reason = platform_ready(self.app, key)
+                if not ready:
+                    result = CheckResult(key, False, reason)
+            if summary is not None:
+                summary.append(dict(platform=key, ok=result.ok, message=result.message,
+                                    route=self.routes.get(key, "")))
+            if not result.ok:
+                failures.append(result)
+        return failures
+
+    def require_ready(self, names: list[str]) -> None:
+        failures = self.preflight(names)
+        if failures:
+            raise PublisherError("发布前检查未通过，未发布任何内容。请检查平台账号或网络。\n" +
+                                 "\n".join(f"{r.platform}：{r.message}" for r in failures))
 
     def accounts(self, names: Optional[list[str]] = None) -> dict[str, str]:
         """探测各平台当前登录账号（best-effort，失败跳过）。
@@ -122,16 +156,48 @@ class Runner:
         for name, enabled in self.resolve_platforms(names):
             if not enabled:
                 continue
+            publisher = None
             try:
-                text = self.make_publisher(name).identity()
+                publisher = self.make_publisher(name)
+                text = publisher.identity()
             except Exception as exc:
                 self.log.warning("探测 %s 登录账号失败：%s", name, exc)
                 continue
+            finally:
+                if getattr(publisher, "http", None):
+                    publisher.http.close()
             if text:
                 resolved[name] = text
         return resolved
 
     # ---------- 发布 ----------
+
+    def validate_targets(self, chapters, names, pairs=None):
+        for name in names:
+            publisher = self.make_publisher(name)
+            try:
+                for chapter in chapters:
+                    if pairs is not None and (name, chapter.key) not in pairs:
+                        continue
+                    if not chapter.title.strip():
+                        raise ValueError(f"{chapter.key} 缺少标题")
+                    if name == "zaimanhua":
+                        publisher._cate(chapter)
+                        limit = max(1, int(publisher.cfg.get("max_pages_per_upload", 500)))
+                        if len(chapter.pages) > limit:
+                            raise ValueError(f"再漫画 {chapter.key} 超过 {limit} 页，请先拆分章节")
+                    if name == "tieba":
+                        publisher._forums(chapter)
+                    if name == "bilibili" and publisher._mode(chapter) == "article":
+                        for key in ("category", "tid"):
+                            try:
+                                if int(publisher._setting(chapter, key, 0) or 0) < 0:
+                                    raise ValueError
+                            except (TypeError, ValueError):
+                                raise ValueError(f"B站 {chapter.key} 的 {key} 必须是非负整数")
+            finally:
+                if getattr(publisher, "http", None):
+                    publisher.http.close()
 
     def load_chapters(self, comic_dir: str, only_chapters: Optional[list[str]] = None) -> list[Chapter]:
         return load_chapters(comic_dir, only_chapters=only_chapters)
@@ -182,6 +248,11 @@ class Runner:
         only_chapters: Optional[list[str]] = None,
         dry_run: bool = False,
         confirm: bool = True,
+        prechecked: bool = False,
+        pairs=None,
+        checkpoint=None,
+        signatures=None,
+        resume_comments=None,
     ) -> list[PublishResult]:
         chapters = self.load_chapters(comic_dir, only_chapters=only_chapters)
         platforms = self.resolve_platforms(names)
@@ -204,6 +275,14 @@ class Runner:
             print(_format_plan(plan, dry_run=True))
             return []
 
+        targets = [name for name, _ in enabled]
+        if pairs is not None:
+            actual = {(n, ch.key) for ch in chapters for n in targets if (n, ch.key) in pairs}
+            if not actual or actual != pairs:
+                raise PublisherError("重试的章节或平台已改变，请重新加载")
+        if signatures is None:
+            self.validate_targets(chapters, targets, pairs)
+            signatures = inspect_chapters(chapters)
         # 确认
         if confirm:
             plan = []
@@ -217,27 +296,42 @@ class Runner:
                         rows.append((name, [f"配置不完整：{exc}"]))
                 plan.append((chapter, rows))
             print(_format_plan(plan, dry_run=False))
+            duplicates = previous(recent(self.output_dir()), chapters, targets, signatures)
+            if duplicates:
+                print("已有相同图片的投稿或待核实记录，请勿重复发布：" + "、".join(duplicates))
             if not _ask_yes_no(f"确认发布以上内容到 {len(enabled)} 个平台？"):
                 print("已取消，未发布任何内容。")
                 return []
+
+        if not prechecked:
+            self.require_ready([name for name, _ in enabled])
+        journal = Journal(self.output_dir(), comic_dir, chapters, targets, signatures,
+                          pairs=pairs, checkpoint=checkpoint)
+        def submit(name, chapter):
+            if resume_comments:
+                return journal.submit(name, chapter, lambda: self._publish_one(name, chapter, resume_comments))
+            cfg = self.app.platforms[name] if name in {"bilibili", "tieba", "zaimanhua", "xiaoheihe"} else None
+            return journal.submit(name, chapter, lambda: self._publish_one(name, chapter), cfg)
 
         results: list[PublishResult] = []
         try:
             parallel = self.app.common.parallel
             if parallel and len(chapters) > 1:
-                results = self._run_parallel(chapters, enabled)
+                results = self._run_parallel(chapters, enabled, submit, pairs)
             else:
-                unit_total = max(1, len(chapters) * len(enabled))
+                unit_total = len(pairs) if pairs else max(1, len(chapters) * len(enabled))
                 unit_done = 0
                 for chapter in chapters:
                     for name, _ in enabled:
+                        if pairs is not None and (name, chapter.key) not in pairs:
+                            continue
                         self._progress_overall(
                             unit_done,
                             unit_total,
                             f"正在发布到 {name}（{chapter.title or chapter.key}），"
                             f"第 {unit_done + 1}/{unit_total} 项",
                         )
-                        results.append(self._publish_one(name, chapter))
+                        results.append(submit(name, chapter))
                         unit_done += 1
                         self._progress_overall(
                             unit_done,
@@ -250,9 +344,10 @@ class Runner:
         _print_summary(results)
         return results
 
-    def _publish_one(self, name: str, chapter: Chapter) -> PublishResult:
-        publisher = self.make_publisher(name)
+    def _publish_one(self, name: str, chapter: Chapter, resume_comments=None) -> PublishResult:
+        publisher = None
         try:
+            publisher = self.make_publisher(name)
             started = time.time()
             account = ""
             try:
@@ -261,26 +356,34 @@ class Runner:
                 account = ""
             if account:
                 self.log.info("[%s] %s 使用账号：%s", chapter.key, name, account)
-            result = publisher.publish(chapter)
+            if resume_comments:
+                result = publisher.resume_comments(chapter, resume_comments)
+            else:
+                result = publisher.publish(chapter)
             if account and isinstance(result.details, dict):
                 result.details.setdefault("account", account)
             if result.status == "ok":
-                self.log.info("[%s] %s 发布成功：%s（%.1fs）", chapter.key, name, result.url, time.time() - started)
+                self.log.info("[%s] %s %s：%s（%.1fs）", chapter.key, name,
+                              result.message or "操作成功", result.url, time.time() - started)
             elif result.status == "partial":
-                self.log.warning("[%s] %s 部分成功：%s", chapter.key, name, result.message)
+                self.log.warning("[%s] %s 需核实：%s", chapter.key, name, result.message)
             else:
                 self.log.error("[%s] %s 发布失败：%s", chapter.key, name, result.message)
             return result
         except Exception as exc:
             self.log.exception("[%s] %s 未捕获异常", chapter.key, name)
             return PublishResult.failed(name, chapter, str(exc))
+        finally:
+            if getattr(publisher, "http", None):
+                publisher.http.close()
 
-    def _run_parallel(self, chapters: list[Chapter], enabled: list[tuple[str, bool]]) -> list[PublishResult]:
+    def _run_parallel(self, chapters: list[Chapter], enabled: list[tuple[str, bool]], submit, pairs) -> list[PublishResult]:
         results: list[PublishResult] = []
-        unit_total = max(1, len(chapters) * len(enabled))
+        unit_total = len(pairs) if pairs else max(1, len(chapters) * len(enabled))
 
         def task(chapter: Chapter) -> list[PublishResult]:
-            return [self._publish_one(name, chapter) for name, _ in enabled]
+            return [submit(name, chapter) for name, _ in enabled
+                    if pairs is None or (name, chapter.key) in pairs]
 
         with ThreadPoolExecutor(max_workers=min(4, len(chapters))) as pool:
             futures = {pool.submit(task, chapter): chapter for chapter in chapters}
@@ -310,7 +413,7 @@ class Runner:
             }
             for r in results
         ]
-        path = self.output_dir() / f"report-{time.strftime('%Y%m%d-%H%M%S')}.json"
+        path = self.output_dir() / f"report-{time.strftime('%Y%m%d-%H%M%S')}-{time.time_ns()}.json"
         path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
         return path
 

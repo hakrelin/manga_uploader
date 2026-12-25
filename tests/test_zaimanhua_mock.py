@@ -123,6 +123,7 @@ class TestZaimanhuaPublisherMock(unittest.TestCase):
         zmh_mod.UPLOAD_IMG_URL = cls._orig["img"]
         zmh_mod.SUBMIT_CHAPTER_URL = cls._orig["submit"]
         cls.server.shutdown()
+        cls.server.server_close()
 
     def setUp(self):
         _Handler.requests_log = []

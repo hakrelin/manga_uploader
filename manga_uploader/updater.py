@@ -46,6 +46,7 @@ PROTECTED_DIRS = {
     ".venv",
     ".tools",
     "output",
+    ".update_backups",
     "__pycache__",
 }
 PROTECTED_FILES = {
@@ -499,7 +500,7 @@ def apply_update(
                 info(f"  … 等共 {len(to_delete)} 个")
         return new_files
 
-    backup_root = root / "output" / "update_backups"
+    backup_root = root / ".update_backups"
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
     backup = backup_root / stamp
     backup.mkdir(parents=True, exist_ok=True)

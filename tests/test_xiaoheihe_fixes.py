@@ -10,6 +10,7 @@ import unittest
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from unittest import mock
+from urllib.parse import parse_qs, urlsplit
 
 from PIL import Image
 
@@ -40,6 +41,31 @@ class _Page:
 
 
 class XiaoheiheFixTest(unittest.TestCase):
+    def test_login_check_uses_upload_info_without_transmitting_images(self):
+        pub = X.XiaoheihePublisher(
+            PlatformConfig(name="xiaoheihe", cookies={"cookie": "heybox_id=1; pkey=old"}),
+            CommonConfig(),
+        )
+        self.addCleanup(pub.http.close)
+        with mock.patch.object(pub.http, "get_json", return_value={
+            "status": "ok", "result": {"topic_list": [1]}
+        }), mock.patch.object(pub.http, "post") as post:
+            post.return_value.json.return_value = {"status": "failed", "msg": "请重新登录"}
+            result = pub.check()
+            self.assertFalse(result.ok)
+            self.assertIn("登录失效", result.message)
+            post.assert_called_once()
+            self.assertEqual(urlsplit(post.call_args.args[0]).path.rstrip("/"), X.INFO_URL)
+            self.assertNotIn("files", post.call_args.kwargs)
+            post.return_value.json.return_value = {"status": "show_captcha"}
+            self.assertIn("验证码", pub.check().message)
+            post.return_value.json.return_value = {"status": "ok", "result": {}}
+            self.assertFalse(pub.check().ok)
+            post.return_value.json.return_value = {
+                "status": "ok", "result": {"keys": ["k"], "bucket": "b", "region": "r"}
+            }
+            self.assertTrue(pub.check().ok)
+
     def test_config_default_publish_draft_is_true(self):
         # README 声明的“默认只存草稿”应与配置默认一致
         self.assertTrue(DEFAULT_SETTINGS["xiaoheihe"]["publish_draft"])
@@ -172,6 +198,12 @@ class _XhhHandler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:  # noqa: N802
         path = self.path.split("?")[0]
         self.__class__.gets.append({"path": path, "query": self.path})
+        if path.rstrip("/") == "/bbs/app/link/tree":
+            link_id = parse_qs(urlsplit(self.path).query)["link_id"][0]
+            self._json(self.tree_response or {"status": "ok", "result": {
+                "link": {"linkid": link_id, "is_only_me_view": False}
+            }})
+            return
         if path == X.DRAFTS_URL:
             links = [{"linkid": int(i)} for i in sorted(self.__class__.draft_ids)]
             self._json({"status": "ok", "result": {"links": links}})
@@ -214,6 +246,7 @@ class XiaoheiheOverflowCommentTest(unittest.TestCase):
     def tearDownClass(cls):
         X.API = cls._orig_api
         cls.server.shutdown()
+        cls.server.server_close()
 
     def setUp(self):
         _XhhHandler.posts = []
@@ -221,6 +254,7 @@ class XiaoheiheOverflowCommentTest(unittest.TestCase):
         _XhhHandler.link_counter = 0
         _XhhHandler.comment_counter = 0
         _XhhHandler.draft_ids = set()
+        _XhhHandler.tree_response = None
         self.tmp = tempfile.TemporaryDirectory()
 
     def tearDown(self):
@@ -269,6 +303,25 @@ class XiaoheiheOverflowCommentTest(unittest.TestCase):
         with mock.patch.object(X.XiaoheihePublisher, "_upload_page", side_effect=fake_upload):
             return publisher.publish(chapter)
 
+    def test_resume_only_explicitly_failed_comments(self):
+        pub = self._publisher()
+        chapter = self._chapter(12)
+        with mock.patch.object(pub, "_create_comment", side_effect=[
+            "ok", X.PublisherError("小黑盒 发表评论失败：拒绝"), "ok", "ok"
+        ]):
+            first = self._run(pub, chapter)
+        self.assertEqual(first.status, "partial")
+        resume = first.details["resume_comments"]
+        self.assertEqual(resume["indexes"], [2])
+        with mock.patch.object(pub, "_create_comment", return_value="ok") as comment, \
+                mock.patch.object(pub, "_post_link") as submit, \
+                mock.patch.object(pub, "_upload_page", return_value=X._UploadedPage("url", 40, 60)):
+            done = pub.resume_comments(chapter, resume)
+            self.assertEqual(done.status, "ok")
+            submit.assert_not_called()
+            comment.assert_called_once()
+            self.assertIn("8–9", comment.call_args.args[1])
+
     def test_overflow_pages_go_to_comments(self):
         # 12 页、单帖上限 5、每条评论 2 张 → 1 帖（5）+ 评论区 4 条（2/2/2/1）
         result = self._run(self._publisher(), self._chapter(12))
@@ -305,10 +358,19 @@ class XiaoheiheOverflowCommentTest(unittest.TestCase):
         self.assertEqual(len(post_calls), 3)   # 5 + 5 + 2
         self.assertEqual(len(comment_calls), 0)
 
+    def test_draft_overflow_stays_in_drafts(self):
+        _XhhHandler.draft_ids = {100001, 100002}
+        result = self._run(self._publisher(publish_draft=True), self._chapter(9))
+        posts = [p for p in _XhhHandler.posts if p["path"] == X.POST_URL]
+        self.assertEqual(len(posts), 2)
+        self.assertTrue(all("draft=1" in p["body"] for p in posts))
+        self.assertFalse(any(p["path"] == X.COMMENT_CREATE_URL for p in _XhhHandler.posts))
+        self.assertEqual(result.status, "ok", result.message)
+
     def test_draft_mode_publishes_as_self_only_then_comments(self):
         """草稿不能评论（站点限制）：超上限时改按「仅自己可见」发布，再补评论区。"""
-        result = self._run(self._publisher(publish_draft=True), self._chapter(9))
-        self.assertEqual(result.status, "ok", result.message)
+        result = self._run(self._publisher(publish_draft=True, overflow_mode="private_comment"), self._chapter(9))
+        self.assertEqual(result.status, "partial", result.message)
         self.assertIn("仅自己可见", result.message)
         post_calls = [p for p in _XhhHandler.posts if p["path"] == X.POST_URL]
         comment_calls = [p for p in _XhhHandler.posts if p["path"] == X.COMMENT_CREATE_URL]
@@ -326,6 +388,7 @@ class XiaoheiheOverflowCommentTest(unittest.TestCase):
         self.assertNotIn("draft=", body)
 
     def test_draft_mode_sends_draft_one(self):
+        _XhhHandler.draft_ids = {100001}
         result = self._run(self._publisher(publish_draft=True), self._chapter(3))
         self.assertEqual(result.status, "ok", result.message)
         body = [p for p in _XhhHandler.posts if p["path"] == X.POST_URL][0]["body"]
@@ -333,10 +396,31 @@ class XiaoheiheOverflowCommentTest(unittest.TestCase):
 
     def test_ok_but_invisible_post_is_reported(self):
         """接口回 ok，但回查帖子不可见（审核中/仅自己可见）时不能报纯成功。"""
-        with mock.patch.object(X.XiaoheihePublisher, "_link_hidden", return_value=True):
-            result = self._run(self._publisher(), self._chapter(3))
+        _XhhHandler.tree_response = {"status": "ok", "result": {
+            "link": {"linkid": 100001, "is_only_me_view": True}}}
+        result = self._run(self._publisher(), self._chapter(3))
         self.assertEqual(result.status, "partial", result.message)
         self.assertIn("仅自己可见", result.message)
+
+    def test_captcha_is_unconfirmed_without_reposting(self):
+        _XhhHandler.tree_response = {"status": "show_captcha"}
+        result = self._run(self._publisher(), self._chapter(3))
+        self.assertEqual(result.status, "partial")
+        self.assertIn("验证码", result.message)
+        self.assertEqual(result.details["link_ids"], ["100001"])
+        self.assertEqual(_XhhHandler.link_counter, 1)
+
+    def test_missing_draft_is_unconfirmed(self):
+        result = self._run(self._publisher(publish_draft=True), self._chapter(3))
+        self.assertEqual(result.status, "partial")
+        self.assertIn("草稿箱未确认", result.message)
+
+    def test_upload_failure_without_post_is_failed(self):
+        with mock.patch.object(X.XiaoheihePublisher, "_upload_page",
+                               side_effect=X.PublisherError("请重新登录")):
+            result = self._publisher().publish(self._chapter(2))
+        self.assertEqual(result.status, "failed")
+        self.assertIn("请重新登录", result.message)
 
     def test_silent_draft_is_reported_not_ok(self):
         """站点把“直接发布”的内容塞进草稿箱时，不能报成功。"""
@@ -545,6 +629,7 @@ class XiaoheiheOverflowCommentTest(unittest.TestCase):
         finally:
             X.API = orig
             server.shutdown()
+            server.server_close()
         self.assertEqual(result.status, "ok", result.message)
         self.assertEqual(_Once.calls, 2)
         first = [p for p in _Once.posts if p["path"] == X.POST_URL][0]["body"]
@@ -584,6 +669,7 @@ class XiaoheiheOverflowCommentTest(unittest.TestCase):
         finally:
             X.API = orig
             server.shutdown()
+            server.server_close()
         self.assertEqual(result.status, "partial")
         self.assertIn("评论区", result.message)
         self.assertIn("帖子不存在", result.message)

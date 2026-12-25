@@ -280,10 +280,12 @@ class HttpClient:
         *,
         allow_redirects: bool = True,
         max_wait: float = 30.0,
-        retry: bool = True,
+        retry: Optional[bool] = None,
         **kwargs: Any,
     ) -> requests.Response:
         last_error: Optional[Exception] = None
+        if retry is None:
+            retry = method.upper() in {"GET", "HEAD", "OPTIONS"}
         attempts = (self.retries + 1) if retry else 1
         request_timeout = kwargs.pop("timeout", None) or max(self.timeout, 1.0)
         attempt = 1
@@ -306,6 +308,8 @@ class HttpClient:
                     continue
                 if resp.status_code >= 400:
                     self._dump(resp)
+                    if not retry and method.upper() == "POST" and resp.status_code >= 500:
+                        raise HttpError(f"提交结果待核实，服务器返回 {resp.status_code}，请先查看平台记录")
                     raise HttpError(
                         f"请求失败 {resp.status_code}：{method} {url}\n响应摘要：{resp.text[:300]}"
                     )
@@ -313,7 +317,9 @@ class HttpClient:
             except (requests.exceptions.ConnectionError, requests.exceptions.Timeout) as exc:
                 last_error = exc
                 # 先试“换一条网络路径”（直连被梯子/防火墙掐断时最有用的那步）
-                if switched < len(self._routes) - 1 and self._switch_route(exc):
+                if not retry and method.upper() == "POST":
+                    raise HttpError("提交结果待核实，请先查看平台记录，避免重复提交：" + type(exc).__name__) from exc
+                if retry and switched < len(self._routes) - 1 and self._switch_route(exc):
                     switched += 1
                     continue
                 if attempt < attempts:

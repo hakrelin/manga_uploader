@@ -16,6 +16,7 @@ class ProtectTest(unittest.TestCase):
         self.assertTrue(updater._is_protected(PurePosixPath(".tools/python/python.exe")))
         self.assertTrue(updater._is_protected(PurePosixPath(".git/config")))
         self.assertTrue(updater._is_protected(PurePosixPath("output/report.json")))
+        self.assertTrue(updater._is_protected(PurePosixPath(".update_backups/old/file.py")))
         self.assertTrue(updater._is_protected(PurePosixPath("config.yaml")))
         self.assertTrue(updater._is_protected(PurePosixPath("config.local.yaml")))
         self.assertTrue(

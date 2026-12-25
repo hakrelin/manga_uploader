@@ -31,6 +31,8 @@ platforms.xiaoheihe.cookies.cookie（整段文本），heybox_id 也直接
 
 from __future__ import annotations
 
+from ..upload_progress import before_submit, cached_upload
+
 import base64
 import hashlib
 import html
@@ -388,6 +390,10 @@ class XiaoheihePublisher(BasePublisher):
     def overflow_mode(self) -> str:
         """单帖装不下时：comment=发到评论区（默认），post=再发一帖（旧行为）。"""
         mode = str(self.cfg.get("overflow_mode") or DEFAULT_OVERFLOW_MODE).strip().lower()
+        if mode == "private_comment":
+            return "comment"
+        if self._publish_draft():
+            return "post"
         return mode if mode in ("comment", "post") else DEFAULT_OVERFLOW_MODE
 
     def comment_max_pages(self) -> int:
@@ -420,14 +426,8 @@ class XiaoheihePublisher(BasePublisher):
         return str(self.cfg.cookies.get("nickname") or "").strip()
 
     def _user_id_from_cookie(self) -> str:
-        """从整段 Cookie 中解析 heybox_id（未单独填时用）。"""
-        if self.user_id:
-            return self.user_id
-        for part in self.cookie_text.split(";"):
-            key, _, value = part.strip().partition("=")
-            if key.strip() == "heybox_id":
-                return value.strip()
-        return ""
+        """签名账号必须与实际发送的 Cookie 一致，旧配置的独立字段仅作兜底。"""
+        return self._cookie_value(self.cookie_text, "heybox_id") or self.user_id
 
     def _device_id(self) -> str:
         return str(self.cfg.get("device_id") or "").strip() or _DEFAULT_DEVICE_ID
@@ -474,12 +474,12 @@ class XiaoheihePublisher(BasePublisher):
                 payload = resp.json()
             except ValueError as exc:
                 raise PublisherError(
-                    f"小黑盒 发布接口未返回 JSON：{resp.text[:200]}"
+                    f"提交结果待核实，小黑盒发布接口未返回 JSON：{resp.text[:200]}"
                 ) from exc
             if payload.get("status") == "ok":
                 if name != "full":
                     self.log.warning(
-                        "原请求被拒（%s），去掉声明/话题等选填字段后发布成功；"
+                        "原请求被拒（%s），去掉声明/话题等选填字段后已提交；"
                         "发送字段：%s", last_msg, ",".join(sorted(payload_body)),
                     )
                 return payload
@@ -501,56 +501,49 @@ class XiaoheihePublisher(BasePublisher):
             )
         raise PublisherError(f"小黑盒 发布失败：{last_msg}")
 
-    def _draft_ids(self) -> set[str]:
-        """草稿箱里的 link_id 集合（只读一次，用来核对“到底发没发出去”）。
+    def identity(self) -> str:
+        uid = self._user_id_from_cookie()
+        return f"小黑盒 UID {uid}" if uid else ""
 
-        站点在没有显式 draft 参数时会按“存草稿”处理，而接口照样回 status=ok，
-        只看返回值会误报“发布成功”。这里拿草稿箱对一遍：内容在草稿箱里就是没发出去。
-        """
-        cached = getattr(self, "_draft_ids_cache", None)
-        if cached is not None:
-            return cached
-        ids: set[str] = set()
+    def _verify_submission(self, link_id: str, as_draft: bool, view_limit: int) -> str:
+        """返回需人工核对的原因。只读回查，绝不重新提交帖子。"""
         try:
-            payload = self.http.get_json(
+            drafts = self.http.get_json(
                 self._signed(DRAFTS_URL, {"offset": 0, "limit": 40, "no_more": "false"}),
-                headers={"Referer": DRAFT_BOX_REFERER},
+                headers={"Referer": DRAFT_BOX_REFERER}, retry=False, timeout=15,
             )
-            if payload.get("status") == "ok":
-                ids = {
-                    str(l.get("linkid") or l.get("link_id") or "")
-                    for l in ((payload.get("result") or {}).get("links") or [])
-                }
-            ids.discard("")
-        except Exception as exc:  # noqa: BLE001 - 只是核对，读不到不影响发布
-            self.log.debug("读取草稿箱失败（跳过草稿核对）：%s", exc)
-            ids = set()
-            self._draft_ids_cache = set()  # 别再重复请求
-            return ids
-        self._draft_ids_cache = ids
-        return ids
-
-    def _link_hidden(self, link_id: str) -> bool:
-        """公开发布后回查帖子：查不到、或只是“仅自己可见”，就当作没真正公开。
-
-        返回 False 表示查不到结论（接口抖动/审核中不判死）。
-        """
+            if drafts.get("status") == "ok":
+                links = (drafts.get("result") or {}).get("links") or []
+                if any(str(row.get("linkid") or row.get("link_id")) == link_id for row in links):
+                    return "" if as_draft else f"选了直接发布，但站点仍把内容建成了草稿，请查看 {WEB}/creator/draft"
+        except Exception as exc:
+            self.log.debug("草稿回查失败：%s", exc)
+        if as_draft:
+            return "草稿箱未确认收录，请稍后查看草稿箱"
         try:
             data = self.http.get_json(
-                self._signed("/bbs/app/link/tree", {"link_id": str(link_id)}),
+                self._signed("/bbs/app/link/tree", {"link_id": link_id}),
                 headers={"Referer": f"{WEB}/app/bbs/link/{link_id}"},
-                retry=False,
-                timeout=15.0,
+                retry=False, timeout=15,
             )
-        except Exception as exc:  # noqa: BLE001 - 只是核对
+            if data.get("status") == "show_captcha":
+                return "回查需要验证码，请在小黑盒网页完成验证并核对帖子"
+            if data.get("status") != "ok":
+                return "帖子详情接口未返回成功，无法确认发布状态"
+            link = (data.get("result") or {}).get("link") or {}
+            if str(link.get("linkid") or link.get("link_id") or "") != link_id:
+                return "未查到对应帖子，可能仍在审核"
+            private = str(link.get("is_only_me_view", "")).lower()
+            if private in ("1", "true") and view_limit != 3:
+                return "帖子仅自己可见，请检查审核状态和可见范围"
+            if private not in ("0", "false", "1", "true"):
+                return "已查到帖子，但无法确认可见范围"
+            if view_limit == 3 and private not in ("1", "true"):
+                return "请立即确认帖子是否按要求设为仅自己可见"
+            return ""
+        except Exception as exc:
             self.log.debug("回查帖子 %s 失败：%s", link_id, exc)
-            return False
-        if data.get("status") != "ok":
-            return False
-        link = (data.get("result") or {}).get("link")
-        if not link:
-            return True  # 帖子不存在（被吞/被删）
-        return bool(link.get("is_only_me_view", False))
+            return "帖子详情回查失败，无法确认发布状态"
 
     def _publish_draft(self) -> bool:
         """草稿开关：默认 true（只存草稿），兼容 config 里 true/false（bool 或字符串）。"""
@@ -605,6 +598,7 @@ class XiaoheihePublisher(BasePublisher):
             path = dump_dir / f"xiaoheihe-{tag}-{stamps}-{hash(str(payload)) % 10000:04d}.json"
             data = {
                 "request": {k: (v if k != "text" else str(v)[:500]) for k, v in body.items()},
+                "link_id": payload.get("link_id"),
                 "response_status": payload.get("status"),
                 "response_msg": payload.get("msg"),
                 "response_result": payload.get("result"),
@@ -657,32 +651,31 @@ class XiaoheihePublisher(BasePublisher):
                 False,
                 f"缺少 Cookie：{', '.join(missing)}（请粘贴访问 xiaoheihe.cn 时的整段 Cookie）",
             )
+        # 社区列表可能对未登录用户开放。仅申请上传位置，不传图片、不提交帖子。
         try:
-            # topic_selection 是编辑器“选社区/话题”接口：登录态可用即视为检查通过
-            payload = self.http.get_json(
-                self._signed(TOPIC_SELECT_URL),
-                headers={"Referer": EDITOR_URL},
-            )
+            payload = self._upload_info({
+                "name": "login-check.jpg", "mimetype": "image/jpeg",
+                "fsize": 16384, "width": 256, "height": 256, "duration": 0,
+            }, retry=False)
         except Exception as exc:
-            return CheckResult(self.key, False, f"网络请求失败：{exc}")
+            response = self.http.last_request
+            if response is not None and response.status_code == 401:
+                return CheckResult(self.key, False, "登录失效，请重新登录小黑盒")
+            return CheckResult(self.key, False, f"无法确认上传权限（{type(exc).__name__}），请稍后重试")
+        if not isinstance(payload, dict):
+            return CheckResult(self.key, False, "上传接口响应异常，无法确认登录状态")
+        if payload.get("status") == "show_captcha":
+            return CheckResult(self.key, False, "小黑盒要求验证码，请在网页完成验证后再检查")
         if payload.get("status") != "ok":
-            msg = _api_error(payload)
-            if self._is_expired(msg):
-                return CheckResult(self.key, False, f"登录失效：{msg}")
-            return CheckResult(self.key, False, f"接口返回异常：{msg}")
-        result = payload.get("result") or {}
-        topics = result.get("topic_list") or []
-        if topics:
-            name = self.nickname or self._user_id_from_cookie() or "未知用户"
-            uid = self._user_id_from_cookie() or "未知"
-            max_pic = self.image_text_max_pages
-            return CheckResult(
-                self.key,
-                True,
-                f"已登录：{name}（uid {uid}），"
-                f"图文单帖上限 {max_pic} 张",
-            )
-        return CheckResult(self.key, False, "登录态可用但未取到可发布社区（可能是新号/风控）")
+            msg = str(payload.get("msg") or payload.get("message") or "").strip()
+            if self._is_expired(msg) or msg.startswith(("请先登录", "未登录", "登录失效")):
+                return CheckResult(self.key, False, "登录失效，请重新登录小黑盒并更新 Cookie")
+            return CheckResult(self.key, False, "无法确认上传权限：" + (msg or "接口未返回成功"))
+        result = payload.get("result")
+        if not isinstance(result, dict) or not all(result.get(k) for k in ("bucket", "region", "keys")):
+            return CheckResult(self.key, False, "上传信息不完整，无法确认登录状态")
+        uid = self._user_id_from_cookie() or "未知"
+        return CheckResult(self.key, True, f"已登录，图片上传权限检查通过（UID {uid}）")
 
     def plan(self, chapter: Chapter) -> list[str]:
         pages = len(chapter.pages)
@@ -702,7 +695,8 @@ class XiaoheihePublisher(BasePublisher):
                 f"（每条最多 {self.comment_max_pages()} 张，共 {posts - 1} 条）"
             )
         elif posts > 1:
-            overflow_note = f"超出的部分再发一帖（共 {posts} 帖）"
+            overflow_note = (f"保存为 {posts} 份草稿，不公开发布" if self._publish_draft()
+                             else f"超出的部分再发一帖（共 {posts} 帖）")
         else:
             overflow_note = "一帖装得下，不需要拆"
         decl = self._declaration()
@@ -819,7 +813,7 @@ class XiaoheihePublisher(BasePublisher):
             # 超出单帖上限的图片：默认不再另发一帖，改成发到首帖评论区。
             # 站点限制：只有“已发布”的内容能评论——草稿会回「该内容已被删除」，
             # 而“仅自己可见”的帖子可以正常评论（已实测）。
-            # 所以「先存草稿」+ 需要评论时，这一帖改成按「仅自己可见」发布。
+            # 仅显式选择 private_comment 才允许草稿改成私密帖子。
             overflow_pages: list = []
             overflow_note = ""
             view_limit = self.view_limit
@@ -827,7 +821,7 @@ class XiaoheihePublisher(BasePublisher):
                 if self._publish_draft():
                     overflow_note = (
                         f"⚠ 草稿不能评论（站点限制）：本篇图数超过单帖上限 {limit} 张，"
-                        "已改为按「仅自己可见」发布，超出的图进评论区；"
+                        "本次改用「仅自己可见」模式，超出的图将发到评论区；"
                         "确认没问题后到创作中心把可见性改成公开即可"
                     )
                     self.log.warning(overflow_note)
@@ -844,8 +838,8 @@ class XiaoheihePublisher(BasePublisher):
             page_done = 0
             head_link_id = ""
             head_as_draft = False
-            silent_draft: list[str] = []  # 选了直接发布、站点却仍存成草稿的帖子
-            hidden: list[str] = []        # 创建成功但对外不可见（审核中/仅自己可见）
+            unconfirmed: list[str] = []
+            link_ids: list[str] = []
             self.log.info(
                 "发布方式：%s（发帖时%s draft 字段）",
                 "先存草稿" if self._publish_draft() else "直接发布",
@@ -870,7 +864,8 @@ class XiaoheihePublisher(BasePublisher):
                             f"（第 {index}/{total} 帖）",
                             chapter_key=chapter.key,
                         )
-                        item = self._upload_page(page)
+                        url = cached_upload(page, mode, lambda: self._upload_page(page).url)
+                        item = _UploadedPage(url, page.width, page.height)
                         uploaded.append(item)
                         page_done += 1
                         self.progress(
@@ -931,75 +926,33 @@ class XiaoheihePublisher(BasePublisher):
                         body.pop("draft", None)
                     if index == 1:
                         head_as_draft = as_draft
+                    before_submit()
                     payload = self._post_link(body)
                     link_id = str(payload.get("link_id") or "").strip()
                     if not link_id:
                         self._dump_post_debug("post-no-id", body, payload)
                         raise PublisherError(
-                            f"小黑盒 发布响应缺少 link_id：{payload}"
+                            f"提交结果待核实，小黑盒发布响应缺少 link_id：{payload}"
                         )
                     if self.common.verbose:
                         self._dump_post_debug("post-ok", body, payload)
                     if index == 1:
                         head_link_id = link_id
-                    if not as_draft and link_id in self._draft_ids():
-                        # 接口回 ok，但内容躺在草稿箱里 —— 就是“选了直接发布还是草稿”
-                        self.log.warning(
-                            "小黑盒 %s 明明选了直接发布，站点却建成了草稿", link_id
-                        )
-                        silent_draft.append(link_id)
-                    if not as_draft and self._link_hidden(link_id):
-                        # 接口回 ok、link_id 也有，但帖子查不到/仅自己可见
-                        self.log.warning("小黑盒 %s 已创建但对外不可见（可能在审核或仅自己可见）", link_id)
-                        hidden.append(link_id)
-                    if as_draft:
-                        # 草稿只存在于创作中心“草稿箱”，公开帖子链接打不开。
-                        # 主动读一次草稿箱确认草稿真的在（而不是“建完即消失”）。
-                        try:
-                            draft_payload = self.http.get_json(
-                                self._signed(
-                                    DRAFTS_URL,
-                                    {"offset": 0, "limit": 40, "no_more": "false"},
-                                ),
-                                headers={"Referer": DRAFT_BOX_REFERER},
-                            )
-                            draft_ids = [
-                                str(l.get("linkid") or l.get("link_id") or "")
-                                for l in ((draft_payload.get("result") or {}).get("links") or [])
-                            ]
-                            if draft_payload.get("status") == "ok" and link_id in draft_ids:
-                                self.log.info(
-                                    "已在草稿箱确认草稿 %s 存在", link_id
-                                )
-                            else:
-                                self.log.warning(
-                                    "创建返回 %s 但草稿箱未立即列出（平台异步，稍后可在草稿箱查看）",
-                                    link_id,
-                                )
-                        except Exception as exc:  # 仅影响提示，不阻塞发布结果
-                            self.log.debug("读取草稿箱确认失败：%s", exc)
-                        url = f"{WEB}/creator/draft"
-                    else:
-                        url = f"{WEB}/app/bbs/link/{link_id}"
+                    link_ids.append(link_id)
+                    url = f"{WEB}/creator/draft" if as_draft else f"{WEB}/app/bbs/link/{link_id}"
                     published.append(url)
-                    self.log.info(
-                        "小黑盒[%s] %s：%s",
-                        mode_label,
-                        "已保存草稿" if as_draft else (
-                            "已发布（仅自己可见）" if view_limit == 3 else "发布成功"
-                        ),
-                        url,
-                    )
-                    self.progress(
-                        "post",
-                        index,
-                        total,
-                        f"第 {index}/{total} 帖"
-                        + ("已保存草稿" if as_draft else (
-                            "已发布（仅自己可见）" if view_limit == 3 else "已发布"
-                        )),
-                        chapter_key=chapter.key,
-                    )
+                    reason = self._verify_submission(link_id, as_draft, view_limit)
+                    if reason:
+                        unconfirmed.append(f"第 {index} 帖（link_id={link_id}）{reason}")
+                        state = "已提交，待核实：" + reason
+                        self.log.warning("小黑盒 %s %s", link_id, state)
+                    else:
+                        state = "已确认草稿" if as_draft else "已查到帖子" + {
+                            3: "（仅自己可见）", 2: "（仅粉丝可见）"
+                        }.get(view_limit, "")
+                        self.log.info("小黑盒 %s %s：%s", link_id, state, url)
+                    self.progress("post", index, total, f"第 {index}/{total} 帖{state}",
+                                  chapter_key=chapter.key)
                 except PublisherError as exc:
                     errors.append(f"第 {index} 帖失败：{exc}")
                     self.log.error("小黑盒 第 %d 帖失败：%s", index, exc)
@@ -1011,6 +964,7 @@ class XiaoheihePublisher(BasePublisher):
 
             # 首帖发好以后，把超出的图片按“每条最多 comment_max_pages 张”发到评论区
             comments_posted = 0
+            failed_comments = []
             if overflow_pages and head_link_id:
                 self.log.info(
                     "超出单帖上限的 %d 页改发首帖评论区（每条最多 %d 张）",
@@ -1022,56 +976,24 @@ class XiaoheihePublisher(BasePublisher):
                     overflow_pages,
                     offset=len(pages) - len(overflow_pages),
                     chapter=chapter,
-                    errors=errors,
+                    errors=errors, failed=failed_comments,
                 )
 
-            if errors:
-                prefix = f"{overflow_note}；" if overflow_note else ""
-                return PublishResult.partial(
-                    self.key,
-                    chapter,
-                    url=published[0] if published else "",
-                    message=f"{prefix}部分失败：{'; '.join(errors)}",
-                    urls=published,
-                    mode=mode,
-                    pages=len(pages),
-                    draft=self._publish_draft(),
-                    comments=comments_posted,
-                )
-            if hidden and not self._publish_draft():
-                return PublishResult.partial(
-                    self.key,
-                    chapter,
-                    url=published[0] if published else "",
-                    message=(
-                        "⚠ 内容已创建，但公开页面查不到或只是「仅自己可见」"
-                        f"（link_id={', '.join(hidden)}）："
-                        "多半在审核中，过几分钟看创作中心；若一直是仅自己可见，"
-                        "去创作中心把可见性改成公开。"
-                    ),
-                    urls=published,
-                    mode=mode,
-                    pages=len(pages),
-                    draft=False,
-                    comments=comments_posted,
-                )
-            if silent_draft and not self._publish_draft():
-                return PublishResult.partial(
-                    self.key,
-                    chapter,
-                    url=published[0] if published else "",
-                    message=(
-                        "⚠ 选了直接发布，但站点仍把内容建成了草稿"
-                        f"（link_id={', '.join(silent_draft)}）："
-                        f"去草稿箱点发布即可，或在小黑盒设置里确认 publish_draft=false。"
-                        f"草稿箱：{WEB}/creator/draft"
-                    ),
-                    urls=published,
-                    mode=mode,
-                    pages=len(pages),
-                    draft=True,
-                    comments=comments_posted,
-                )
+            if errors or unconfirmed or overflow_note:
+                notes = [overflow_note] if overflow_note else []
+                notes.extend(errors)
+                notes.extend(unconfirmed)
+                if published:
+                    notes.append("请先核对创作中心，避免重复发布")
+                details = dict(urls=published, link_ids=link_ids, mode=mode, pages=len(pages),
+                               draft=head_as_draft, comments=comments_posted, unconfirmed=bool(unconfirmed))
+                if failed_comments and not unconfirmed and head_link_id:
+                    details["resume_comments"] = dict(link=head_link_id, offset=limit,
+                                                      size=self.comment_max_pages(), indexes=failed_comments)
+                if not published:
+                    return PublishResult.failed(self.key, chapter, "；".join(notes), **details)
+                return PublishResult.partial(self.key, chapter, url=published[0],
+                                             message="；".join(notes), **details)
             note = (
                 f"已存入小黑盒草稿箱 {len(published)} 条"
                 if head_as_draft
@@ -1087,14 +1009,16 @@ class XiaoheihePublisher(BasePublisher):
             )
             if comments_posted:
                 note += f"，剩余 {len(overflow_pages)} 页已补到评论区（{comments_posted} 条）"
-            if overflow_note:
-                note = f"{overflow_note}。{note}"
+            if not head_as_draft and view_limit == 2:
+                note += "（仅粉丝可见）"
             return PublishResult.ok(
                 self.key,
                 chapter,
                 url=published[0],
                 message=f"{note}，共 {len(pages)} 页",
                 urls=published,
+                link_ids=link_ids,
+                draft=head_as_draft,
                 mode=mode,
                 pages=len(pages),
                 comments=comments_posted,
@@ -1144,6 +1068,26 @@ class XiaoheihePublisher(BasePublisher):
             return str(items[0].get("commentid") or "")
         return ""
 
+    def resume_comments(self, chapter, resume):
+        """仅续传明确失败的评论，绝不创建新的主帖。"""
+        link = str(resume["link"])
+        offset, size = int(resume["offset"]), int(resume["size"])
+        indexes = set(resume["indexes"])
+        pages = self.prepare_pages(chapter)
+        try:
+            if not link.isdigit() or not 0 < offset < len(pages) or size <= 0 or not indexes:
+                raise PublisherError("续图记录不完整，请到平台核实")
+            errors, failed = [], []
+            posted = self._post_overflow_comments(link, pages[offset:], offset=offset, chapter=chapter,
+                errors=errors, failed=failed, only=indexes, size=size)
+            url = f"{WEB}/app/bbs/link/{link}"
+            if errors or posted != len(indexes):
+                return PublishResult.partial(self.key, chapter, url, "；".join(errors) or "请核实评论",
+                    resume_comments=dict(resume, indexes=failed) if failed else None)
+            return PublishResult.ok(self.key, chapter, url, f"已补发 {posted} 条评论，未重复发主帖")
+        finally:
+            self.cleanup_prepared(chapter)
+
     def _post_overflow_comments(
         self,
         link_id: str,
@@ -1152,12 +1096,17 @@ class XiaoheihePublisher(BasePublisher):
         offset: int,
         chapter: Chapter,
         errors: list[str],
+        failed=None, only=None, size=None,
     ) -> int:
         """把超出的页面按每条评论一组发到首帖评论区，返回成功的评论条数。"""
-        chunks = chunk_list(pages, self.comment_max_pages())
-        done = 0
+        size = size or self.comment_max_pages()
+        chunks = chunk_list(pages, size)
         posted = 0
         for index, group in enumerate(chunks, 1):
+            if only is not None and index not in only:
+                continue
+            done = (index - 1) * size
+            submitting = False
             start = offset + done + 1
             end = offset + done + len(group)
             try:
@@ -1174,6 +1123,7 @@ class XiaoheihePublisher(BasePublisher):
                     urls.append(self._upload_page(_page).url)
                     done += 1
                 text = f"（续 {index}/{len(chunks)}）第 {start}–{end} 页"
+                submitting = True
                 comment_id = self._create_comment(link_id, text, urls)
                 posted += 1
                 self.log.info(
@@ -1193,6 +1143,8 @@ class XiaoheihePublisher(BasePublisher):
                     chapter_key=chapter.key,
                 )
             except Exception as exc:
+                if failed is not None and (not submitting or str(exc).startswith("小黑盒 发表评论失败：")):
+                    failed.append(index)
                 errors.append(f"评论区第 {index} 条（第 {start}–{end} 页）失败：{exc}")
                 self.log.error(
                     "小黑盒 评论区续图失败（第 %d–%d 页）：%s", start, end, exc
@@ -1202,6 +1154,18 @@ class XiaoheihePublisher(BasePublisher):
         return posted
 
     # ---------- 图片上传 ----------
+
+    def _upload_info(self, file_info: dict, *, retry: bool = True) -> dict:
+        resp = self.http.post(
+            self._signed(INFO_URL),
+            data={
+                "scope": "any",
+                "need_cache": "0",
+                "file_infos": json.dumps([file_info], ensure_ascii=False),
+            },
+            headers={"Referer": EDITOR_URL}, retry=retry,
+        )
+        return resp.json()
 
     def _upload_page(self, page):
         """单张图片：预占位 → COS 直传 → 回调，返回带 url/宽高的记录。"""
@@ -1214,17 +1178,7 @@ class XiaoheihePublisher(BasePublisher):
             "height": page.height,
             "duration": 0,
         }
-        # 1) 预占位：拿 bucket/key/region
-        resp = self.http.post(
-            self._signed(INFO_URL),
-            data={
-                "scope": "any",
-                "need_cache": "0",
-                "file_infos": json.dumps([file_info], ensure_ascii=False),
-            },
-            headers={"Referer": EDITOR_URL},
-        )
-        payload = resp.json()
+        payload = self._upload_info(file_info)
         if payload.get("status") != "ok":
             msg = _api_error(payload)
             hint = ""
