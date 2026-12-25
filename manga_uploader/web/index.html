@@ -171,7 +171,7 @@ try {
           <template v-else>
             <div class="meta-sec">
               <div class="meta-sec-head">
-                <span class="meta-sec-title">基本信息（必填/常用）</span>
+                  <span class="meta-sec-title">基本信息</span>
               </div>
               <div class="edit-grid">
                 <div class="field">
@@ -190,6 +190,14 @@ try {
                   <label class="field-label">社团</label>
                   <input type="text" v-model="metaForm.circle" class="input">
                 </div>
+                <div class="field">
+                  <label class="field-label" for="book-group">汉化组</label>
+                  <input id="book-group" v-model="metaForm.group" class="input" placeholder="自动加入平台标题">
+                </div>
+                <div class="field">
+                  <label class="field-label" for="book-tags">标签</label>
+                  <input id="book-tags" v-model="metaForm.tags" class="input" placeholder="多个标签用逗号分隔">
+                </div>
                 <div class="field field-wide">
                   <label class="field-label">简介 / 正文<span class="field-hint"> B站、贴吧发为正文 · 再漫画为漫画简介 · e-hentai 为上传者评论</span></label>
                   <textarea v-model="metaForm.description" class="textarea" rows="4"></textarea>
@@ -197,9 +205,9 @@ try {
               </div>
             </div>
 
-            <div class="meta-sec">
-              <div class="meta-sec-head">
-                <span class="meta-sec-title">补充信息（罗马音自动生成 · 展会 · 系列 · 标签等）</span>
+            <details class="meta-sec">
+              <summary class="pc-fold-head">补充信息 · 展会、罗马音、系列与章节</summary>
+              <div class="meta-sec-head" style="margin-top:10px">
                 <div class="meta-sec-actions">
                   <button class="btn btn-ghost btn-sm" :disabled="busy" @click="fillRomajiNames">作者/社团/展会 → 罗马音</button>
                   <button class="btn btn-ghost btn-sm" :disabled="busy" @click="fillRomajiTitle">日文标题 → 英文标题</button>
@@ -209,35 +217,51 @@ try {
               <div class="edit-grid">
                 <div v-for="f in META_EXTRA_EXTRA" :key="f.key" class="field" :class="{ 'field-wide': f.key === 'tags' }">
                   <label class="field-label">{{ f.label }}</label>
-                  <input type="text" v-model="metaForm[f.key]" class="input">
+                  <upload-choice v-if="f.key === 'language'" field="language" :label="f.label"
+                    v-model="metaForm[f.key]"></upload-choice>
+                  <input v-else type="text" v-model="metaForm[f.key]" class="input">
                 </div>
               </div>
-              <p class="hint-text">输入日文原/汉字后会自动调用本地引擎回填罗马音；系列/标签等可后补，随“保存内容”写入 manga.json。</p>
-            </div>
+              <p class="hint-text">罗马音留空时自动生成。标题标注语言用于组合标题，画廊语言在下方单独设置。</p>
+            </details>
             <div class="meta-sec">
               <details class="pc-fold">
-                <summary class="pc-fold-head">各平台发布内容（默认自动组合，可手改覆盖）</summary>
+                <summary class="pc-fold-head">平台发布内容 · 分类、语言与投稿文案</summary>
                 <div class="pc-toolbar">
+                  <label class="check-row"><input type="checkbox" v-model="showAllPlatforms">显示未选平台</label>
                   <button class="btn btn-ghost btn-sm" :disabled="busy"
                           @click="regeneratePlatformContent"
                           title="按当前「漫画信息」重算各平台标题/正文等（会覆盖下面手写的内容）">
                     ↻ 按漫画信息重新生成
                   </button>
-                  <span class="hint-text">留空 = 每次发布时按漫画信息自动组合；手写过的字段才会写进 manga.json。</span>
+                  <span class="hint-text">这里的修改只对本书生效。标题和正文默认随漫画信息更新。</span>
                 </div>
+                <p v-if="!showAllPlatforms && !Object.values(quickTargets).some(Boolean)" class="hint-text">
+                  请在上方选择发布平台，或勾选「显示未选平台」提前编辑。
+                </p>
                 <p v-if="platformDrift.length" class="pc-drift">
                   ⚠ 这些字段和当前漫画信息组合出来的内容不一致：{{ platformDrift.join("、") }}。<br>
                   如果是<b>改信息之前</b>留下的旧值，点上面的「↻ 按漫画信息重新生成」再「保存内容」即可刷新；
                   是你特意手写的就忽略这条（发布时以手写内容为准）。
                 </p>
-                <div v-for="(schema, plat) in PLATFORM_CONTENT_SCHEMA" :key="plat" class="pc-plat">
+                <div v-for="(schema, plat) in PLATFORM_CONTENT_SCHEMA" :key="plat" class="pc-plat"
+                     v-show="quickTargets[plat] || showAllPlatforms">
                   <div class="pc-plat-head">
                     <span class="plat-dot" :class="'dot-' + plat"></span>{{ PLAT_LABELS[plat] || plat }}
+                    <span class="field-hint">{{ quickTargets[plat] ? '本次发布' : '未选中' }}</span>
                   </div>
                   <div class="edit-grid">
                     <div v-for="f in schema" :key="f.key" class="field" :class="{ 'field-wide': f.kind === 'textarea' }">
-                      <label class="field-label">{{ f.label }}</label>
-                      <textarea v-if="f.kind === 'textarea'" rows="3"
+                      <div class="field-label">{{ f.label }}
+                        <button v-if="platformTouched[plat][f.key] && f.kind !== 'select'"
+                          class="pc-reset" @click="restoreAuto(plat, f.key)">
+                          {{ ['forum','list_name'].includes(f.key) ? '跟随账号' : '恢复自动' }}
+                        </button>
+                      </div>
+                      <upload-choice v-if="f.kind === 'select'" :field="f.key" :label="f.label"
+                        :empty-label="defaultChoice(plat, f.key)" :model-value="platformContent[plat][f.key]"
+                        @update:model-value="setChoice(plat, f.key, $event)"></upload-choice>
+                      <textarea v-else-if="f.kind === 'textarea'" rows="3"
                         v-model="platformContent[plat][f.key]"
                         @input="markPlatformTouched(plat, f.key)"
                         class="textarea"></textarea>
@@ -248,8 +272,6 @@ try {
                     </div>
                   </div>
                 </div>
-                <p class="hint-text">留空 = 按漫画信息自动组合（composer）；填写后以这里为准，
-                  随「保存内容」写入 manga.json（没写过的字段不会再被写进文件，所以改标题/简介会一直跟着变）。</p>
               </details>
             </div>
 
@@ -486,9 +508,9 @@ try {
             </div>
             <div v-for="(placeholder, extraKey) in extrasOf(card)" :key="extraKey" class="field">
               <label class="field-label">{{ extraLabel(extraKey) }}</label>
-              <select v-if="extraKey === 'cate'" class="input" v-model="config.platforms[card.key].settings.cate">
-                <option v-for="(label, val) in CATE_OPTIONS" :key="val" :value="val">{{ val }} - {{ label }}</option>
-              </select>
+              <upload-choice v-if="UPLOAD_CHOICES[extraKey]" :field="extraKey" :label="extraLabel(extraKey)"
+                :empty-label="extraKey === 'cate' ? '' : extraKey === 'langtype' ? '默认 · 汉化' : '上传页默认'"
+                v-model="config.platforms[card.key].settings[extraKey]"></upload-choice>
               <input v-else type="text" v-model="config.platforms[card.key].settings[extraKey]"
                 class="input" :placeholder="placeholder">
             </div>

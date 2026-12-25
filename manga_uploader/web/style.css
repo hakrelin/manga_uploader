@@ -1534,7 +1534,7 @@ html, body {
 
 .edit-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(240px, 100%), 1fr));
   gap: 12px 18px;
 }
 .edit-grid .field-wide { grid-column: 1 / -1; }
@@ -1561,7 +1561,18 @@ html, body {
   margin-bottom: 10px;
 }
 .meta-sec-title { font-size: 12px; font-weight: 600; color: var(--text-2); }
-.meta-sec-actions { display: flex; gap: 8px; }
+.meta-sec-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.edit-grid .field { min-width: 0; }
+.pc-reset {
+  border: 0;
+  background: transparent;
+  color: var(--accent);
+  font: inherit;
+  font-weight: 500;
+  cursor: pointer;
+  padding: 0 4px;
+}
+.pc-reset:hover { text-decoration: underline; }
 
 .pc-fold-head {
   font-size: 13px;

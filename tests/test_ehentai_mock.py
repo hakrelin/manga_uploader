@@ -307,6 +307,16 @@ class TestEhentaiPublisherMock(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
+    def test_official_language_type_zero(self):
+        cfg = PlatformConfig(name="ehentai", cookies={"ipb_member_id": "1", "ipb_pass_hash": "h"},
+                             settings={"langtype": 0, "upload_mode": "files"})
+        publisher = EhentaiPublisher(cfg, CommonConfig(output_dir=str(Path(self.tmp.name) / "out")))
+        result = publisher.publish(_make_chapter(Path(self.tmp.name)))
+        self.assertEqual(result.status, "ok", result.message)
+        body = _Handler.posts[0]["body"]
+        self.assertIn(b'name="langtype"\r\n\r\n0\r\n', body)
+        self.assertNotIn(b'name="langctl"', body)
+
     def test_publish(self):
         cfg = PlatformConfig(
             name="ehentai",

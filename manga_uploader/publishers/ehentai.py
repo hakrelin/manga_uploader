@@ -877,7 +877,11 @@ class EhentaiPublisher(BasePublisher):
                         data[field.name] = value
                 # 其它未知文本框：不填，避免把默认值/占位符误当成内容提交
             elif field.type == "radio":
-                wanted = str(meta.get("langtype") or self.cfg.get("langtype") or "").strip()
+                # YAML/JSON 里的数字 0 也是有效值（官方/无字）。
+                choice = meta.get("langtype")
+                if choice is None or not str(choice).strip():
+                    choice = self.cfg.get("langtype")
+                wanted = str(choice if choice is not None else "").strip()
                 if not wanted and field.name.lower() == "langtype":
                     # 汉化上传场景默认“Translated（汉化）”，可配置为 0/2
                     wanted = "1"

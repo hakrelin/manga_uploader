@@ -353,7 +353,7 @@ def _chapter_summary(comic_dir: str) -> dict[str, Any]:
             fields[f["key"]] = (
                 ", ".join(str(v) for v in value)
                 if isinstance(value, (list, tuple))
-                else str(value or "")
+                else str(value if value is not None else "")
             )
         platforms_content[plat] = fields
     return {

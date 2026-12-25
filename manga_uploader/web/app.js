@@ -16,7 +16,50 @@ const SOURCE_CHOICES = [
   ["下拉框：评分（按选项文本匹配）", "rating"],
 ];
 
-const CATE_OPTIONS = { "1": "原创作品", "2": "原创汉化", "3": "个人扫漫", "4": "转载作品" };
+// 下拉框展示中文说明，保存时仍使用上传接口要求的原值。
+const GALLERY_LANGUAGES = {
+  Chinese:"中文", Japanese:"日文", English:"英文", "No Text":"无字", Korean:"韩文",
+  French:"法文", German:"德文", Spanish:"西班牙文", Italian:"意大利文",
+  Russian:"俄文", Portuguese:"葡萄牙文", Thai:"泰文", Vietnamese:"越南文",
+  Indonesian:"印尼文", Polish:"波兰文", Other:"其他",
+};
+const UPLOAD_CHOICES = {
+  category_label: { Doujinshi:"同人志", Manga:"漫画", "Non-H":"非成人向",
+    "Artist CG":"画师 CG", "Game CG":"游戏 CG", Western:"欧美", "Image Set":"图集",
+    Cosplay:"角色扮演", "Asian Porn":"亚洲成人", Misc:"其他" },
+  language_label: GALLERY_LANGUAGES,
+  langtype: { "0":"官方 / 无字", "1":"汉化", "2":"改写" },
+  cate: { "1":"原创作品", "2":"原创汉化", "3":"个人扫漫", "4":"转载作品" },
+};
+const settingKey = key => ({ category:"category_label", language:"language_label" })[key] || key;
+const UploadChoice = {
+  props: ["modelValue", "field", "label", "emptyLabel"],
+  emits: ["update:modelValue"],
+  setup(props, { emit }) {
+    const choices = computed(() => UPLOAD_CHOICES[settingKey(props.field)]);
+    const value = computed(() => String(props.modelValue ?? ""));
+    const custom = ref(false);
+    const editable = ["category_label", "language_label"].includes(settingKey(props.field));
+    const unknown = computed(() => value.value && !Object.hasOwn(choices.value, value.value));
+    function choose(event) {
+      custom.value = event.target.value === "__custom__";
+      if (!custom.value) emit("update:modelValue", event.target.value);
+      else nextTick(() => event.target.nextElementSibling?.focus());
+    }
+    watch(() => props.modelValue, v => { if (v && !unknown.value) custom.value = false; });
+    return { choices, value, editable, custom, unknown, choose };
+  },
+  template: `
+    <select class="input" :aria-label="label" :value="custom ? '__custom__' : value" @change="choose">
+      <option v-if="emptyLabel" value="">{{ emptyLabel }}</option>
+      <option v-if="unknown" :value="value">{{ value }}（自定义）</option>
+      <option v-for="(name, code) in choices" :key="code" :value="code">{{ name }} · {{ code }}</option>
+      <option v-if="editable" value="__custom__">自定义…</option>
+    </select>
+    <input v-if="custom" class="input" :aria-label="'自定义' + label" :value="value"
+      placeholder="填写上传页中的选项名称" @input="$emit('update:modelValue', $event.target.value)">
+  `,
+};
 
 // 漫画信息 · 次级字段（展会/社团/汉化组/日英标题/系列/标签等，对齐 composer）
 const META_EXTRA = [
@@ -37,19 +80,17 @@ const META_EXTRA = [
 ];
 
 // 次要/自动生成字段：基本信息（中文标题/日文标题/作者/社团/简介）已在
-// 上方单独陈列，这里放罗马音、展会、汉化组、系列、标签等补充项
+// 上方单独陈列，这里放罗马音、展会、系列等补充项
 const META_EXTRA_EXTRA = [
   { key: "event", label: "展会（如 C105）" },
   { key: "event_en", label: "展会罗马音（自动）" },
   { key: "author_en", label: "作者罗马音（自动）" },
   { key: "circle_en", label: "社团罗马音（自动）" },
-  { key: "group", label: "汉化组（如 茶与金平糖汉化组）" },
   { key: "title_en", label: "英文/罗马音标题（自动）" },
   { key: "series", label: "系列/tag 中文（如 东方）" },
   { key: "series_en", label: "系列英文（如 Touhou Project）" },
   { key: "series_jp", label: "系列日文（如 東方Project）" },
-  { key: "language", label: "语言（Chinese）" },
-  { key: "tags", label: "标签（逗号分隔，如 东方,汉化）" },
+  { key: "language", label: "标题标注语言" },
   { key: "chapter_name", label: "章节名（默认短篇）" },
 ];
 
@@ -67,9 +108,9 @@ const PLATFORM_CONTENT_SCHEMA = {
     { key: "description", label: "正文", kind: "textarea" },
   ],
   ehentai: [
-    { key: "category", label: "画廊类型（如 Manga）", kind: "text" },
-    { key: "language", label: "画廊语言（如 Chinese）", kind: "text" },
-    { key: "langtype", label: "语言类型（0官方/1汉化/2改写）", kind: "text" },
+    { key: "category", label: "画廊类型", kind: "select" },
+    { key: "language", label: "画廊语言", kind: "select" },
+    { key: "langtype", label: "语言类型", kind: "select" },
     { key: "gname_en", label: "英文标题", kind: "text" },
     { key: "gname_jp", label: "日文标题", kind: "text" },
     { key: "comment", label: "上传者评论", kind: "textarea" },
@@ -78,7 +119,7 @@ const PLATFORM_CONTENT_SCHEMA = {
     { key: "work_name", label: "作品名", kind: "text" },
     { key: "chapter_name", label: "章节名（默认短篇）", kind: "text" },
     { key: "introduction", label: "简介", kind: "textarea" },
-    { key: "cate", label: "作品类型（1原创/2汉化/3扫漫/4转载）", kind: "text" },
+    { key: "cate", label: "作品类型", kind: "select" },
   ],
   xiaoheihe: [
     { key: "title", label: "标题（≤30 字）", kind: "text" },
@@ -183,6 +224,7 @@ async function api(path, opts = {}) {
 }
 
 createApp({
+  components: { UploadChoice },
   setup() {
     // 支持 ?page=accounts|settings|workbench 直达（可收藏/调试）
     const pageParam = new URLSearchParams(location.search).get("page");
@@ -565,12 +607,28 @@ createApp({
     }
     function schedPlatformLabel(key) { return PLAT_LABELS[key] || key; }
     let composeTimer = null;
-    let composing = false;
+    let composeVersion = 0;
 
     function markPlatformTouched(plat, field) {
       platformTouched[plat][field] = true;
       platformEdited[plat][field] = true; // 本次会话里手写过的（提示时不用再提醒用户）
     }
+    function setChoice(plat, field, value) {
+      platformContent[plat][field] = value;
+      platformTouched[plat][field] = platformEdited[plat][field] = !!value;
+    }
+    function restoreAuto(plat, field) {
+      platformContent[plat][field] = platformAuto[plat][field] || "";
+      platformTouched[plat][field] = platformEdited[plat][field] = false;
+    }
+    function defaultChoice(plat, field) {
+      const key = settingKey(field);
+      const value = String(config.platforms[plat]?.settings?.[key] ?? "").trim()
+        || (key === "langtype" ? "1" : "");
+      const name = UPLOAD_CHOICES[key][value] || value || "上传页默认";
+      return "跟随账号 · " + name;
+    }
+    const showAllPlatforms = ref(false);
 
     // 每个平台字段「最后一次纯自动组合出来的值」（忽略 manga.json 里已存的覆盖），
     // 用来区分“自动内容”和“手写覆盖”，并发现“改信息前留下的旧值”
@@ -584,7 +642,7 @@ createApp({
     // 把一份组合结果合并到页面上的各平台发布内容：
     // - 留空的字段：直接显示自动组合结果（= 跟随漫画信息，不写盘）
     // - 与自动结果相同的字段：说明只是以前自动写入的值，跟着信息走（不再当成手写覆盖）
-    // - 与自动结果不同、且没在本次编辑过：按最新信息刷新（避免“改了标题却不更新”）
+    // - 已存且不同于自动结果的字段按手写覆盖保留
     // - 真手写的字段（输入框里改过）：保留，除非 force（按漫画信息重新生成）
     function mergeComposed(pc, force = false) {
       Object.keys(pc || {}).forEach((plat) => {
@@ -594,23 +652,12 @@ createApp({
           if (!(field in platformContent[plat])) return;
           const auto = values[field] || "";
           platformAuto[plat][field] = auto;
-          if (!auto) return;
           const cur = platformContent[plat][field];
-          if (force) {
-            platformContent[plat][field] = auto;
-            platformTouched[plat][field] = false;
-            return;
-          }
-          if (!cur) {
-            platformContent[plat][field] = auto;
-            return;
-          }
-          if (cur === auto) {
-            // 内容和自动组合一致：不算手写覆盖，之后跟着漫画信息走
-            platformTouched[plat][field] = false;
-            return;
-          }
-          if (!platformTouched[plat][field]) platformContent[plat][field] = auto;
+          // 分区、文集等没有自动值，重新生成也不能清掉手填设置。
+          if (cur && cur !== auto && platformTouched[plat][field] && !(force && auto)) return;
+          platformContent[plat][field] = auto;
+          platformTouched[plat][field] = false;
+          platformEdited[plat][field] = false;
         });
       });
     }
@@ -641,13 +688,19 @@ createApp({
 
     // 按当前漫画信息实时组合各平台发布内容（不写盘），并回填留空的罗马音
     async function refreshCompose(forceNonTouched = false) {
-      if (!comicDir.value.trim() || composing) return;
-      composing = true;
+      clearTimeout(composeTimer);
+      const dir = comicDir.value.trim();
+      if (!dir) return false;
+      const version = ++composeVersion;
+      const book = metaBook();
+      const current = () => version === composeVersion && dir === comicDir.value.trim()
+        && JSON.stringify(book) === JSON.stringify(metaBook());
       try {
         const r = await api("/api/compose", {
           method: "POST", json: true,
-          body: JSON.stringify({ dir: comicDir.value.trim(), book: metaBook() }),
+          body: JSON.stringify({ dir, book }),
         });
+        if (!current()) return false;
         const romaji = r.romaji || {};
         if (r.language && !metaForm.language) metaForm.language = r.language;
         ["event_en", "author_en", "circle_en"].forEach((k) => {
@@ -656,10 +709,10 @@ createApp({
         if (romaji.title_en && !metaForm.title_en) metaForm.title_en = romaji.title_en;
         // platforms_auto = 不参考已存覆盖、纯按漫画信息算出来的值（后端提供）
         mergeComposed(r.platforms_auto || r.platforms_content || {}, forceNonTouched);
+        return true;
       } catch (e) {
-        // 组合失败不阻塞编辑（可能是漫画目录未加载完整）
-      } finally {
-        composing = false;
+        if (current()) toastMsg("自动组合失败：" + e.message);
+        return false;
       }
     }
 
@@ -674,8 +727,9 @@ createApp({
       )) return;
       busy.value = true;
       try {
-        await refreshCompose(true);
-        toastMsg("已按当前漫画信息重新生成，点「保存内容」写入 manga.json");
+        if (await refreshCompose(true)) {
+          toastMsg("已按当前漫画信息重新生成，点「保存内容」写入 manga.json");
+        }
       } finally {
         busy.value = false;
       }
@@ -1743,6 +1797,7 @@ createApp({
           PLATFORM_CONTENT_SCHEMA[plat].forEach((f) => {
             platformContent[plat][f.key] = saved[f.key] || "";
             platformTouched[plat][f.key] = !!saved[f.key]; // 已存覆盖视为“用户意图”
+            platformEdited[plat][f.key] = false;
           });
         });
         await refreshCompose(); // 各平台栏目立即显示自动组合结果
@@ -2976,12 +3031,8 @@ createApp({
       connectLog();
       if (nav.value === "history") refreshHistory();
       // 漫画信息变化 → 自动组合各平台发布内容并回填罗马音（本地引擎）。
-      // 只监听“源字段”；代码回填 *_en 不会再次触发，避免循环请求。
-      ["event", "author", "circle", "group", "title", "title_jp",
-       "series", "series_en", "series_jp", "language", "tags",
-       "chapter_name", "description"].forEach((key) => {
-        watch(() => metaForm[key], scheduleCompose);
-      });
+      // 包括手动修改的英文标题和罗马音。回填只写空字段，值稳定后停止。
+      watch(metaForm, scheduleCompose, { flush: "sync" });
       watch(logLines, scrollLog);
       watch(logOpen, (v) => { if (v) logNew.value = 0; });
     });
@@ -3012,7 +3063,8 @@ createApp({
       theme, themeLabel, themeIcon, cycleTheme,
       aiForm, aiStatus, aiSave, aiTest, dictOpen,
       PLAT_LABELS, pageUrl, META_EXTRA, META_EXTRA_EXTRA, PLATFORM_CONTENT_SCHEMA, platformContent,
-      SOURCE_CHOICES, CATE_OPTIONS,
+      SOURCE_CHOICES, UPLOAD_CHOICES, defaultChoice, setChoice, restoreAuto,
+      showAllPlatforms, platformTouched,
       markPlatformTouched, platformDrift, regeneratePlatformContent,
       anyUnconfigured, publishTargetsText, xhSettings,
       quickTargets, quickPlatHint, quickChipTitle, quickWarning, toggleQuickPlatform,
