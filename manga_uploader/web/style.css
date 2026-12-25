@@ -1538,6 +1538,16 @@ html, body {
   gap: 12px 18px;
 }
 .edit-grid .field-wide { grid-column: 1 / -1; }
+.meta-status {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.meta-status .input { width: auto; max-width: 100%; }
+details .meta-status { margin-top: 10px; }
 .edit-actions {
   display: flex;
   align-items: center;

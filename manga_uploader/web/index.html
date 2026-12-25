@@ -118,7 +118,11 @@ try {
       <div class="card">
         <div class="card-head">
           <h2><span class="step">1</span>漫画与内容</h2>
-          <span v-if="summary" class="badge">{{ summary.pages }} 页 · {{ summary.size }}</span>
+          <div v-if="summary" class="meta-status">
+            <span role="status" :class="saveError ? 'danger-text' : 'hint-text'">{{ saveStatus }}</span>
+            <button v-if="saveError" class="btn btn-sm" :disabled="busy || saving" @click="saveMeta">重试保存</button>
+            <span class="badge">{{ summary.pages }} 页 · {{ summary.size }}</span>
+          </div>
         </div>
         <div class="card-body">
           <!-- 快速切换发布平台：直接点选本次要发到哪些平台，不用回「平台账号」页 -->
@@ -168,7 +172,7 @@ try {
           </template>
 
           <!-- 已加载：编辑整本内容 -->
-          <template v-else>
+          <div v-else :inert="busy || sched.busy">
             <div class="meta-sec">
               <div class="meta-sec-head">
                   <span class="meta-sec-title">基本信息</span>
@@ -241,7 +245,7 @@ try {
                 </p>
                 <p v-if="platformDrift.length" class="pc-drift">
                   ⚠ 这些字段和当前漫画信息组合出来的内容不一致：{{ platformDrift.join("、") }}。<br>
-                  如果是<b>改信息之前</b>留下的旧值，点上面的「↻ 按漫画信息重新生成」再「保存内容」即可刷新；
+                  如果是<b>改信息之前</b>留下的旧值，点上面的「↻ 按漫画信息重新生成」即可刷新；
                   是你特意手写的就忽略这条（发布时以手写内容为准）。
                 </p>
                 <div v-for="(schema, plat) in PLATFORM_CONTENT_SCHEMA" :key="plat" class="pc-plat"
@@ -277,11 +281,22 @@ try {
 
             <p v-if="summary.over_10mb" class="hint-text">⚠ {{ summary.over_10mb }} 张超过 10MB，发布时会自动压缩</p>
             <div class="edit-actions">
-              <span class="hint-text">保存后写入漫画目录的 manga.json，预览与发布都以它为准</span>
-              <button class="btn btn-ghost btn-sm" @click="resetPick">换一本…</button>
-              <button class="btn btn-primary" :disabled="busy" @click="saveMeta">保存内容</button>
+              <span role="status" :class="saveError ? 'danger-text' : 'hint-text'">{{ saveStatus }}</span>
+              <button class="btn btn-ghost btn-sm" :disabled="busy || running" @click="resetPick">换一本…</button>
+              <button class="btn btn-primary" :disabled="busy || saving" @click="saveMeta">{{ saveError ? '重试保存' : '保存内容' }}</button>
             </div>
-          </template>
+            <details v-if="summary.backups?.length" class="meta-sec">
+              <summary class="pc-fold-head">恢复漫画信息 · 最近 {{ summary.backups.length }} 个版本</summary>
+              <div class="meta-status">
+                <select class="input" aria-label="历史版本" v-model="backupId">
+                  <option value="">选择备份时间</option>
+                  <option v-for="b in summary.backups" :key="b.id" :value="b.id">{{ new Date(b.time).toLocaleString() }}</option>
+                </select>
+                <button class="btn btn-sm" :disabled="dirty || saving || !backupId || running" @click="restoreMeta">恢复所选版本</button>
+                <span class="hint-text">{{ dirty ? '请先保存当前修改。' : '仅恢复漫画信息和平台字段，保留图片、封面和页序。' }}</span>
+              </div>
+            </details>
+          </div>
         </div>
       </div>
 
@@ -600,6 +615,17 @@ try {
         </div>
         <button class="btn" :disabled="busy" @click="saveConfig">保存配置</button>
       </header>
+
+      <div class="card">
+        <div class="card-head">
+          <h2>漫画信息</h2>
+          <label class="check-row"><input type="checkbox" v-model="autoSave">自动保存</label>
+        </div>
+        <div class="card-body">
+          停止编辑 2 秒后保存漫画信息和手动修改的平台字段。图片编辑需单独应用。开关仅在当前浏览器地址生效。
+          <p class="hint-text">关闭后可手动保存。立即发布和云端定时仍会在检查前保存。</p>
+        </div>
+      </div>
 
       <div class="card">
         <div class="card-head">

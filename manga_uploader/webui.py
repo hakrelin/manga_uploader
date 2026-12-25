@@ -26,6 +26,7 @@ from .config import (
     DEFAULT_SETTINGS,
     PlatformConfig,
 )
+from .meta_store import atomic_write, serialized
 from .comic import META_FILES, find_meta_file, load_chapters, read_meta
 from .browser_login import LOGIN_SPECS as BROWSER_LOGIN_SPECS
 from .publishers.ehentai import DEFAULT_FIELD_ROWS
@@ -527,6 +528,7 @@ def write_quick_meta(folder: Path, meta: dict[str, str]) -> None:
 
 
 # ------------------------------------------------------------ 页序落盘
+@serialized
 def write_page_order(
     comic_dir: str | Path,
     chapter_key: str,
@@ -573,17 +575,7 @@ def write_page_order(
     else:
         entry.pop("pages", None)
 
-    meta_file = meta_file or (root / "manga.json")
-    if meta_file.suffix.lower() in (".yaml", ".yml"):
-        import yaml
-
-        meta_file.write_text(
-            yaml.safe_dump(data, allow_unicode=True, sort_keys=False), encoding="utf-8"
-        )
-    else:
-        meta_file.write_text(
-            json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8"
-        )
+    _dump_meta(meta_file or (root / "manga.json"), data)
 
 
 # ---------------------------------------------------------------- Staff 页
@@ -610,13 +602,10 @@ def _dump_meta(meta_file: Path, data: dict) -> None:
     if meta_file.suffix.lower() in (".yaml", ".yml"):
         import yaml
 
-        meta_file.write_text(
-            yaml.safe_dump(data, allow_unicode=True, sort_keys=False), encoding="utf-8"
-        )
+        text = yaml.safe_dump(data, allow_unicode=True, sort_keys=False)
     else:
-        meta_file.write_text(
-            json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8"
-        )
+        text = json.dumps(data, ensure_ascii=False, indent=2)
+    atomic_write(meta_file, text)
 
 
 def _chapter_entry(data: dict, chapter_key: str) -> dict:
@@ -714,6 +703,7 @@ def read_staff_rows(comic_dir: str | Path, chapter_key: str) -> Optional[dict]:
     return None
 
 
+@serialized
 def write_staff_rows(
     comic_dir: str | Path,
     chapter_key: str,
@@ -767,6 +757,7 @@ def write_staff_rows(
     return len(clean)
 
 
+@serialized
 def upsert_staff_page(comic_dir: str | Path, chapter_key: str, data: bytes) -> int:
     """把前端渲染好的 staff 页 PNG 落成章节第 2 页（封面后），重复生成覆盖不堆叠。
 
@@ -942,6 +933,7 @@ def read_bcover(comic_dir: str | Path, chapter_key: str) -> dict:
     }
 
 
+@serialized
 def write_bcover(
     comic_dir: str | Path,
     chapter_key: str,

@@ -608,16 +608,55 @@ createApp({
     function schedPlatformLabel(key) { return PLAT_LABELS[key] || key; }
     let composeTimer = null;
     let composeVersion = 0;
+    let filling = false;
+    const generatedNames = {};
+    const romanSources = {author:"author_en", event:"event_en", circle:"circle_en", title_jp:"title_en"};
+    const autoSave = ref(true);
+    try { autoSave.value = localStorage.getItem("mu-meta-autosave") !== "0"; } catch {}
+    const dirty = ref(false), saving = ref(false), saveError = ref(""), savedAt = ref("");
+    const backupId = ref("");
+    let saveTimer, activeWrite, editVersion = 0;
+    let composedBook = "";
+    const saveStatus = computed(() => saveError.value || (saving.value ? "正在保存…" :
+      dirty.value ? (autoSave.value ? "正在编辑 · 等待自动保存" : "有未保存的修改") :
+      savedAt.value || (autoSave.value ? "自动保存已开启" : "手动保存模式")));
+
+    function queueSave() {
+      clearTimeout(saveTimer);
+      if (autoSave.value && dirty.value) {
+        saveTimer = setTimeout(() => saveContentMeta(true).catch(e => toastMsg(e.message)), 2000);
+      }
+    }
+    function edited() {
+      if (filling || !summary.value) return;
+      editVersion++;
+      dirty.value = true;
+      saveError.value = "";
+      queueSave();
+    }
+    watch(autoSave, on => {
+      try { localStorage.setItem("mu-meta-autosave", on ? "1" : "0"); } catch {}
+      queueSave();
+    });
+    window.addEventListener("beforeunload", e => {
+      if (!dirty.value && !saving.value && !previewChapters.value.some(ch => chapterEdits(ch))) return;
+      e.preventDefault();
+      e.returnValue = "";
+    });
+
 
     function markPlatformTouched(plat, field) {
+      edited();
       platformTouched[plat][field] = true;
       platformEdited[plat][field] = true; // 本次会话里手写过的（提示时不用再提醒用户）
     }
     function setChoice(plat, field, value) {
+      edited();
       platformContent[plat][field] = value;
       platformTouched[plat][field] = platformEdited[plat][field] = !!value;
     }
     function restoreAuto(plat, field) {
+      edited();
       platformContent[plat][field] = platformAuto[plat][field] || "";
       platformTouched[plat][field] = platformEdited[plat][field] = false;
     }
@@ -702,13 +741,19 @@ createApp({
         });
         if (!current()) return false;
         const romaji = r.romaji || {};
-        if (r.language && !metaForm.language) metaForm.language = r.language;
-        ["event_en", "author_en", "circle_en"].forEach((k) => {
-          if (romaji[k] && !metaForm[k]) metaForm[k] = romaji[k];
-        });
-        if (romaji.title_en && !metaForm.title_en) metaForm.title_en = romaji.title_en;
+        filling = true;
+        try {
+          if (r.language && !metaForm.language) metaForm.language = r.language;
+          for (const k of Object.values(romanSources)) {
+            if (romaji[k] && !metaForm[k]) {
+              generatedNames[k] = romaji[k];
+              metaForm[k] = romaji[k];
+            }
+          }
+        } finally { filling = false; }
         // platforms_auto = 不参考已存覆盖、纯按漫画信息算出来的值（后端提供）
         mergeComposed(r.platforms_auto || r.platforms_content || {}, forceNonTouched);
+        composedBook = JSON.stringify(metaBook());
         return true;
       } catch (e) {
         if (current()) toastMsg("自动组合失败：" + e.message);
@@ -723,12 +768,13 @@ createApp({
       if (rows.length && !window.confirm(
         "将按当前「漫画信息」重新生成各平台发布内容，覆盖这些字段里已有的内容：\n\n"
         + rows.map((r) => "  · " + r.label + (r.session ? "（本次手写）" : "")).join("\n")
-        + "\n\n（生成后再点「保存内容」写入 manga.json）继续吗？"
+        + "\n\n继续吗？"
       )) return;
       busy.value = true;
       try {
         if (await refreshCompose(true)) {
-          toastMsg("已按当前漫画信息重新生成，点「保存内容」写入 manga.json");
+          edited();
+          toastMsg("已按当前漫画信息重新生成");
         }
       } finally {
         busy.value = false;
@@ -736,6 +782,8 @@ createApp({
     }
 
     function scheduleCompose() {
+      if (filling) return;
+      edited();
       clearTimeout(composeTimer);
       composeTimer = setTimeout(refreshCompose, 500);
     }
@@ -764,7 +812,7 @@ createApp({
         aiStatus.value = "已保存" + (aiForm.enabled ? "（AI 转换已开启）" : "（AI 转换未开启）");
         toastMsg("AI 设置已保存");
       } catch (e) {
-        toastMsg("保存失败：" + e.message);
+        toastMsg(e.message);
       } finally {
         busy.value = false;
       }
@@ -1764,23 +1812,16 @@ createApp({
       }).catch((e) => toastMsg("导入失败：" + e.message));
     }
 
-    async function loadComic() {
-      let raw = comicDir.value.trim();
-      if (!raw) { toastMsg("请先填写漫画目录路径"); return; }
-      busy.value = true;
+    function populateMeta(r) {
+      clearTimeout(saveTimer);
+      clearTimeout(composeTimer);
+      composeVersion++;
+      composedBook = "";
+      dirty.value = false;
+      saveError.value = savedAt.value = backupId.value = "";
+      filling = true;
       try {
-        if (ARCHIVE_RE.test(raw)) {
-          // 路径是压缩包 → 先自动导入（解压到导入缓存）再按目录加载
-          const imp = await api("/api/import-path", {
-            method: "POST", json: true, body: JSON.stringify({ path: raw }),
-          });
-          comicDir.value = imp.dir || raw;
-          raw = comicDir.value.trim();
-        }
-        const r = await api("/api/load", {
-          method: "POST", json: true, body: JSON.stringify({ dir: raw }),
-        });
-        summary.value = r;
+        for (const key in generatedNames) delete generatedNames[key];
         const m = (r.meta || {});
         metaForm.title = m.title || "";
         metaForm.author = m.author || "";
@@ -1800,6 +1841,31 @@ createApp({
             platformEdited[plat][f.key] = false;
           });
         });
+      } finally { filling = false; }
+    }
+
+    async function loadComic() {
+      if (summary.value && (dirty.value || saving.value)) {
+        try { await saveContentMeta(); }
+        catch (e) { toastMsg(e.message); return; }
+      }
+      let raw = comicDir.value.trim();
+      if (!raw) { toastMsg("请先填写漫画目录路径"); return; }
+      busy.value = true;
+      try {
+        if (ARCHIVE_RE.test(raw)) {
+          // 路径是压缩包 → 先自动导入（解压到导入缓存）再按目录加载
+          const imp = await api("/api/import-path", {
+            method: "POST", json: true, body: JSON.stringify({ path: raw }),
+          });
+          comicDir.value = imp.dir || raw;
+          raw = comicDir.value.trim();
+        }
+        const r = await api("/api/load", {
+          method: "POST", json: true, body: JSON.stringify({ dir: raw }),
+        });
+        summary.value = r;
+        populateMeta(r);
         await refreshCompose(); // 各平台栏目立即显示自动组合结果
         await previewFull(); // 加载后自动弹出发布预览
       } catch (e) {
@@ -1810,7 +1876,20 @@ createApp({
       }
     }
 
-    function resetPick() {
+    async function resetPick() {
+      if (busy.value || running.value) return;
+      if (previewChapters.value.some(ch => chapterEdits(ch)) &&
+          !window.confirm("换一本会丢弃尚未应用的图片编辑，继续吗？")) return;
+      if (dirty.value || saving.value) {
+        if (!autoSave.value && !saving.value && !window.confirm("还有未保存的漫画信息。保存后换一本？")) return;
+        busy.value = true;
+        try { await saveContentMeta(); }
+        catch (e) { toastMsg(e.message); return; }
+        finally { busy.value = false; }
+      }
+      clearTimeout(composeTimer);
+      clearTimeout(saveTimer);
+      composeVersion++;
       summary.value = null;
       comicDir.value = "";
       previewChapters.value = [];
@@ -1842,15 +1921,65 @@ createApp({
       return out;
     }
 
-    async function saveContentMeta() {
-      await api("/api/meta", {
-        method: "POST", json: true,
-        body: JSON.stringify({
-          dir: comicDir.value.trim(),
-          book: metaBook(),
-          platforms: platformOverridesPayload(),
-        }),
-      });
+    async function saveContentMeta(automatic = false) {
+      clearTimeout(saveTimer);
+      while (activeWrite) {
+        await activeWrite;
+        if (!dirty.value) return;
+      }
+      const dir = comicDir.value.trim();
+      if (!summary.value || !dir) throw new Error("请先加载漫画");
+      if (automatic && (!dirty.value || !autoSave.value)) return;
+      const version = editVersion;
+      saving.value = true;
+      saveError.value = "";
+      activeWrite = (async () => {
+        // 手动保存或发布可能早于 500ms 组合计时器。先拿到当前的自动值。
+        const needsCompose = composedBook !== JSON.stringify(metaBook());
+        if ((needsCompose && !await refreshCompose()) || editVersion !== version) {
+          if (automatic && editVersion !== version) return;
+          throw new Error("漫画信息正在更新，请稍后重试保存");
+        }
+        if (automatic && !autoSave.value) return;
+        const result = await api("/api/meta", {
+          method: "POST", json: true,
+          body: JSON.stringify({ dir, revision: summary.value.revision,
+            book: metaBook(), platforms: platformOverridesPayload() }),
+        });
+        Object.assign(summary.value, {revision: result.revision, backups: result.backups});
+        backupId.value = "";
+        if (editVersion !== version) {
+          if (!automatic) throw new Error("保存期间内容有变化，请重新确认");
+          return;
+        }
+        summary.value.meta = metaBook();
+        dirty.value = false;
+        savedAt.value = (automatic ? "已自动保存 " : "已保存 ") + new Date().toLocaleTimeString();
+      })();
+      try { await activeWrite; }
+      catch (e) {
+        dirty.value = true;
+        saveError.value = e.message;
+        throw e;
+      } finally {
+        saving.value = false;
+        activeWrite = null;
+      }
+    }
+
+    async function restoreMeta() {
+      if (!backupId.value || saving.value || busy.value || dirty.value) return;
+      if (!window.confirm("恢复所选版本的漫画信息和平台设置？当前版本会保留为备份，图片和页序不变。")) return;
+      busy.value = true;
+      try {
+        const r = await api("/api/meta", {method:"POST", json:true,
+          body:JSON.stringify({dir: comicDir.value.trim(), restore: backupId.value, revision: summary.value.revision})});
+        Object.assign(summary.value, r);
+        populateMeta(r);
+        await refreshCompose();
+        savedAt.value = "已恢复 " + new Date().toLocaleTimeString();
+      } catch(e) { toastMsg(e.message); }
+      finally { busy.value = false; }
     }
 
     async function fillRomajiNames() {
@@ -1886,39 +2015,20 @@ createApp({
       }
     }
 
-    // 预填系列（东方）：只填表单，需点「保存内容」写入 manga.json
+    // 预填系列（东方），沿用表单保存逻辑 manga.json
     function prefillTouhouSeries() {
       metaForm.series = "东方";
       metaForm.series_en = "Touhou Project";
       metaForm.series_jp = "東方Project";
-      toastMsg("已预填系列：东方 / Touhou Project / 東方Project（点“保存内容”写入）");
+      toastMsg("已预填系列：东方 / Touhou Project / 東方Project");
     }
 
     async function saveMeta() {
       if (!comicDir.value.trim()) return;
       busy.value = true;
       try {
-        // 1) 先按当前漫画信息保存顶层字段
-        const r = await api("/api/meta", {
-          method: "POST", json: true,
-          body: JSON.stringify({
-            dir: comicDir.value.trim(),
-            book: metaBook(),
-          }),
-        });
-        // 2) 各平台发布内容跟随最新漫画信息刷新（手写覆盖保留）
-        await refreshCompose();
-        // 3) 只把手写的平台字段写回 manga.json；其余留给 composer 实时组合
-        await api("/api/meta", {
-          method: "POST", json: true,
-          body: JSON.stringify({
-            dir: comicDir.value.trim(),
-            book: {},
-            platforms: platformOverridesPayload(),
-          }),
-        });
-        toastMsg("内容已保存：漫画信息已更新；各平台发布内容只保存你手写过的字段（其余自动组合）");
-        await loadComic();
+        await saveContentMeta();
+        toastMsg("漫画信息已保存");
       } catch (e) {
         toastMsg("保存失败：" + e.message);
       } finally {
@@ -2161,10 +2271,12 @@ createApp({
       if (!targets.length) { toastMsg("请先选择发布平台"); return; }
       const pub = {dir:comicDir.value.trim(), config:configSnapshot, platforms:targets};
       const snapshot = () => JSON.stringify([comicDir.value.trim(), payload(), metaBook(), platformOverridesPayload()]);
-      const before = snapshot();
+      const configBefore = JSON.stringify(configSnapshot);
       busy.value = checkingPublish.value = true;
       try {
         await saveContentMeta();
+        if (configBefore !== JSON.stringify(payload())) throw new Error("配置已变化，请重新检查。");
+        const before = snapshot();
         const {fd,hasEdits} = buildEditsRequest(pub);
         const report = await inspectPublication(pub, hasEdits ? fd : null);
         if (snapshot() !== before) throw new Error("配置或漫画信息已变化，请重新检查。");
@@ -3031,7 +3143,17 @@ createApp({
       connectLog();
       if (nav.value === "history") refreshHistory();
       // 漫画信息变化 → 自动组合各平台发布内容并回填罗马音（本地引擎）。
-      // 包括手动修改的英文标题和罗马音。回填只写空字段，值稳定后停止。
+      // 只联动本次自动生成的罗马音，保留手填和从磁盘读到的值。
+      for (const [source, target] of Object.entries(romanSources)) {
+        watch(() => metaForm[source], () => {
+          if (!filling && generatedNames[target] && generatedNames[target] === metaForm[target]) {
+            metaForm[target] = "";
+          }
+        }, {flush:"sync"});
+        watch(() => metaForm[target], () => {
+          if (!filling) delete generatedNames[target];
+        }, {flush:"sync"});
+      }
       watch(metaForm, scheduleCompose, { flush: "sync" });
       watch(logLines, scrollLog);
       watch(logOpen, (v) => { if (v) logNew.value = 0; });
@@ -3057,7 +3179,7 @@ createApp({
       bcover, bcoverFileEl, openBcover, closeBcover, bcoverPickFile,
       onBcoverFile, bcoverPreset, onBcoverImgLoad, bcoverTranslateY, saveBcover,
       fillStaffTemplate,
-      resetPick, saveMeta,
+      resetPick, saveMeta, autoSave, dirty, saving, saveStatus, saveError, backupId, restoreMeta,
       logLines, logBox, logOpen, logNew, clearLog, toast, modal, helpOpen, lanAddr,
       publishIssues, looksLikeLoginProblem, checkingPublish, fixAccount,
       theme, themeLabel, themeIcon, cycleTheme,

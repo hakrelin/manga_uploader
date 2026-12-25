@@ -28,7 +28,7 @@ from typing import Any, Optional
 from urllib.parse import parse_qs, unquote, urlparse
 
 from . import build_stamp
-from . import composer
+from . import composer, meta_store
 from .comic import find_meta_file, load_chapters, read_meta
 from .config import (
     AppConfig,
@@ -319,21 +319,7 @@ WEB_META_FIELDS: list[tuple[str, str]] = [
 ]
 
 
-def _chapter_summary(comic_dir: str) -> dict[str, Any]:
-    root = Path(comic_dir)
-    chapters = load_chapters(comic_dir, strict=False)
-    meta_file = find_meta_file(root)
-    top = read_meta(meta_file) if meta_file else {}
-    if not isinstance(top, dict):
-        top = {}
-    total_pages = sum(len(c.pages) for c in chapters)
-    total_bytes = sum(p.stat().st_size for c in chapters for p in c.pages)
-    over = sum(
-        1
-        for chapter in chapters
-        for p in chapter.pages
-        if p.stat().st_size > 10 * 1024 * 1024
-    )
+def _editable_fields(top):
     meta: dict[str, str] = {}
     for key, _label in WEB_META_FIELDS:
         value = top.get(key)
@@ -356,9 +342,29 @@ def _chapter_summary(comic_dir: str) -> dict[str, Any]:
                 else str(value if value is not None else "")
             )
         platforms_content[plat] = fields
+    return {"book": meta, "platforms": platforms_content}
+
+
+def _chapter_summary(comic_dir: str) -> dict[str, Any]:
+    root = Path(comic_dir)
+    chapters = load_chapters(comic_dir, strict=False)
+    meta_file = find_meta_file(root)
+    top = read_meta(meta_file) if meta_file else {}
+    if not isinstance(top, dict):
+        top = {}
+    total_pages = sum(len(c.pages) for c in chapters)
+    total_bytes = sum(p.stat().st_size for c in chapters for p in c.pages)
+    over = sum(
+        1
+        for chapter in chapters
+        for p in chapter.pages
+        if p.stat().st_size > 10 * 1024 * 1024
+    )
+    editable = _editable_fields(top)
     return {
-        "meta": meta,
-        "platforms_content": platforms_content,
+        "meta": editable["book"],
+        "platforms_content": editable["platforms"],
+        "revision": meta_store.revision(editable),
         "chapters": len(chapters),
         "pages": total_pages,
         "size": human_size(total_bytes),
@@ -516,10 +522,12 @@ def _book_to_compose(comic_dir: str, book: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+@meta_store.serialized
 def _save_comic_meta(
     comic_dir: str,
     book: dict[str, Any],
     platforms: Optional[dict[str, dict[str, Any]]] = None,
+    *, versions=None, expected=None,
 ) -> Path:
     """把漫画信息顶层字段与各平台发布内容写回漫画目录的 manga.json（不存在则创建）。
 
@@ -528,14 +536,10 @@ def _save_comic_meta(
     """
     root = Path(comic_dir)
     meta_file = find_meta_file(root)
-    data: dict[str, Any] = {}
-    if meta_file:
-        try:
-            data = read_meta(meta_file)
-        except Exception:
-            data = {}
-    if not isinstance(data, dict):
-        data = {}
+    data = read_meta(meta_file) if meta_file else {}
+    before = _editable_fields(data)
+    if expected is not None and expected != meta_store.revision(before):
+        raise ValueError("漫画信息已在其他窗口修改。请先保留当前编辑内容，再重新载入漫画。")
     changed = False
     for key, _label in WEB_META_FIELDS:
         if key not in book:
@@ -579,7 +583,6 @@ def _save_comic_meta(
             store = existing.get(plat)
             if not isinstance(store, dict):
                 store = {}
-                existing[plat] = store
             touched = False
             for fkey, fval in fields.items():
                 text = str(fval or "").strip()
@@ -595,6 +598,7 @@ def _save_comic_meta(
                         store.pop(fkey, None)
                         touched = True
             if touched:
+                existing[plat] = store
                 changed = True
     # 单本导入生成的 chapters 里 folder="root" 条目同步标题/简介
     chapters = data.get("chapters")
@@ -602,17 +606,15 @@ def _save_comic_meta(
         for entry in chapters:
             if isinstance(entry, dict) and str(entry.get("folder")) == "root":
                 for k in ("title", "description"):
-                    if k in book:
+                    if k in book and str(book.get(k) or "").strip() != before["book"][k]:
                         entry[k] = str(book.get(k) or "").strip()
     path = meta_file or (root / "manga.json")
     if not changed and path.exists():
         return path
-    if path.suffix.lower() in (".yaml", ".yml"):
-        import yaml
-
-        path.write_text(yaml.safe_dump(data, allow_unicode=True, sort_keys=False), encoding="utf-8")
-    else:
-        path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    if versions and meta_file and before != _editable_fields(data):
+        versions.keep(before)
+    from .webui import _dump_meta
+    _dump_meta(path, data)
     return path
 
 
@@ -2104,7 +2106,9 @@ class WebHandler(BaseHTTPRequestHandler):
             self._json(400, {"error": "缺少漫画目录"})
             return
         try:
-            summary = _chapter_summary(comic_dir)
+            with meta_store.lock:
+                summary = _chapter_summary(comic_dir)
+                summary["backups"] = meta_store.Versions(self._config_path(), comic_dir).list()
         except Exception as exc:
             self._json(500, {"error": f"加载失败：{exc}"})
             return
@@ -2115,17 +2119,30 @@ class WebHandler(BaseHTTPRequestHandler):
         comic_dir = str(data.get("dir") or "").strip()
         book = data.get("book")
         platforms = data.get("platforms")
-        if not comic_dir or not isinstance(book, dict):
-            self._json(400, {"error": "缺少参数"})
+        if not comic_dir or not Path(comic_dir).is_dir():
+            self._json(400, {"error": "漫画目录不存在"})
             return
-        platforms = platforms if isinstance(platforms, dict) else None
         try:
-            path = _save_comic_meta(comic_dir, book, platforms=platforms)
+            with meta_store.lock:
+                versions = meta_store.Versions(self._config_path(), comic_dir)
+                if "restore" in data:
+                    saved = versions.get(data["restore"])
+                    book, platforms = saved["book"], saved["platforms"]
+                if not isinstance(book, dict):
+                    raise ValueError("缺少漫画信息")
+                path = _save_comic_meta(comic_dir, book,
+                    platforms=platforms if isinstance(platforms, dict) else None,
+                    versions=versions, expected=data.get("revision"))
+                editable = _editable_fields(read_meta(path))
+                result = {"ok": True, "path": str(path), "revision": meta_store.revision(editable),
+                          "backups": versions.list()}
+                if "restore" in data:
+                    result.update(meta=editable["book"], platforms_content=editable["platforms"])
         except Exception as exc:
             self._json(500, {"error": f"保存失败：{exc}"})
             return
         self.server.state.ring.append("INFO", f"已保存漫画内容：{path}")
-        self._json(200, {"ok": True, "path": str(path)})
+        self._json(200, result)
 
     def _api_compose(self) -> None:
         """按当前漫画信息实时组合各平台发布内容（只计算不写盘）。"""
