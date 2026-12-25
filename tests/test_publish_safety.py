@@ -20,6 +20,15 @@ from manga_uploader.single import SinglePost, publish_single
 
 
 class PublishSafety(unittest.TestCase):
+    def test_scheduler_only_accepts_bearer_header(self):
+        state = Mock(token="test-key")
+        request = Mock(path="/api/jobs?token=test-key", headers={})
+        self.assertFalse(scheduler.auth_ok(request, state))
+        request.headers["Authorization"] = "Bearer wrong"
+        self.assertFalse(scheduler.auth_ok(request, state))
+        request.headers["Authorization"] = "Bearer test-key"
+        self.assertTrue(scheduler.auth_ok(request, state))
+
     def setUp(self):
         td = tempfile.TemporaryDirectory()
         self.addCleanup(td.cleanup)

@@ -28,7 +28,7 @@ from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Optional
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import urlparse
 
 from . import util
 from .comic import load_chapters
@@ -612,13 +612,11 @@ class SchedulerState:
 
 def auth_ok(handler: BaseHTTPRequestHandler, state: SchedulerState) -> bool:
     header = handler.headers.get("Authorization", "")
-    query_token = parse_qs(urlparse(handler.path).query).get("token", [""])[0]
-    given = ""
-    if header.lower().startswith("bearer "):
-        given = header[7:].strip()
-    elif query_token:
-        given = query_token.strip()
-    return secrets.compare_digest(given, state.token)
+    # URL 可能被浏览器和代理记录，只接受请求头中的令牌。
+    if not header.lower().startswith("bearer "):
+        return False
+    given = header[7:].strip()
+    return given.isascii() and secrets.compare_digest(given, state.token)
 
 
 def json_response(handler: BaseHTTPRequestHandler, code: int, payload: Any) -> None:
