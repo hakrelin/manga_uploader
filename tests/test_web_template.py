@@ -71,6 +71,26 @@ const scriptStart = html.indexOf("<script>", start);
 const template = html.slice(start, scriptStart > 0 ? scriptStart : html.length).trim();
 try {
   Vue.compile(template);
+  // 从任务中心进入时可能还没加载漫画。实际渲染弹窗，覆盖空摘要访问。
+  const modal = template.match(/<div v-if="schedOpen"[\s\S]*?\n<\/div>/)[0];
+  const render = Vue.compile(modal);
+  for (const summary of [null, { chapters: 1 }]) {
+    const tree = render({
+      schedOpen: true, sched: { jobs: [], allCh: true, server: "", token: "" },
+      summary, comicDir: summary ? "book" : "", cards: [], previewChapters: [],
+      testSchedConn() {}, refreshSchedJobs() {}, createSchedJob() {},
+    }, []);
+    const nodes = [];
+    function visit(node) {
+      nodes.push(node);
+      if (Array.isArray(node.children)) node.children.forEach(visit);
+    }
+    visit(tree);
+    if (!nodes.some(n => n.props?.type === "password") ||
+        nodes.some(n => n.props?.type === "datetime-local") !== Boolean(summary)) {
+      throw Error("云端任务连接区或创建表单显示异常");
+    }
+  }
 } catch (err) {
   console.error("模板编译失败：" + err.message);
   process.exit(1);

@@ -726,13 +726,13 @@ try {
             <button class="btn btn-ghost" :disabled="sched.busy" @click="refreshSchedJobs">刷新</button>
           </div>
         </div>
-        <div class="field">
+        <div v-if="summary" class="field">
           <label class="field-label">发布时间 <span class="field-hint">按你本机时区填写；创建后以服务器确认的时间为准</span></label>
           <input type="datetime-local" v-model="sched.at" class="input">
         </div>
       </div>
 
-      <div class="sched-opts">
+      <div v-if="summary" class="sched-opts">
         <div>
           <span class="field-label">发布平台：</span>
           <span v-for="c in cards" :key="c.key" class="check-inline">
@@ -759,12 +759,13 @@ try {
         </div>
       </div>
 
-      <div class="input-row" style="margin: 12px 0">
+      <div v-if="summary" class="input-row" style="margin: 12px 0">
         <button class="btn btn-primary" :disabled="sched.busy || !comicDir" @click="createSchedJob">
           {{ sched.busy ? '正在检查账号并提交…' : '创建定时任务' }}
         </button>
         <span class="hint-text">当前目录：{{ comicDir || '（未加载漫画）' }}</span>
       </div>
+      <p v-else class="hint-text">可直接查看和管理云端任务。如需创建任务，请先在工作台加载漫画。</p>
       <p v-if="sched.error" class="danger-text">{{ sched.error }}</p>
 
       <div v-if="sched.jobs.length" class="prof-table sched-table">
@@ -805,8 +806,8 @@ try {
           </span>
         </div>
       </div>
-      <p v-else-if="sched.server" class="hint-text" style="margin-top:8px">
-        （暂无任务，先创建；创建后请保留此弹窗或点「刷新」查看状态）</p>
+      <p v-else-if="!sched.error" class="hint-text" style="margin-top:8px">
+        {{ sched.server && sched.token ? '暂无云端任务，可点击「刷新」查看最新状态。' : '请填写云端服务器地址和 API Token，然后点击「刷新」。' }}</p>
     </div>
   </div>
 </div>
