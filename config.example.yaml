@@ -16,10 +16,10 @@ common:
   output_dir: output   # 报告/调试文件目录
   confirm: true        # 发布前二次确认
   parallel: false      # 多个章节并行发布
-  # 代理：全自动，不用配置，也没有可填的项。
-  #   国内站（B站/贴吧/小黑盒/再漫画）：直连 → 系统代理，哪条通走哪条；
-  #   e-hentai：系统代理 → 直连；失败自动切换。
-  #   下面两个键只为兼容老配置保留：proxy_url 只会被当成候选之一，use_system_proxy 不再生效。
+  # 本机网络：auto 自动、proxy 仅用代理、prefer_proxy 优先代理、tun 跟随系统路由
+  # 平台 settings 可单独填写 network_mode 覆盖；proxy 模式未填地址时检测系统代理。
+  network_mode: auto
+  proxy_url: ""  # 例如 http://127.0.0.1:7890（请核对实际 HTTP/混合端口）
 
   # 罗马音 AI 转换（可选）：填 OpenAI 兼容接口后，“展会/作者/社团/日文标题
   # → 罗马音（AI）”按钮会优先调用大模型自动分词读音；失败自动回退本地引擎。

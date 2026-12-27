@@ -48,6 +48,20 @@ class ExitIpApiTest(unittest.TestCase):
         self.assertEqual(data["note"], "香港")
         self.assertTrue(data["blocked"])
 
+    def test_unsaved_network_settings_without_platform_cookies(self):
+        config = {"common": {"network_mode": "proxy", "proxy_url": "localhost:2222"},
+                  "platforms": {"bilibili": {"cookies": {"SESSDATA": "private"}}}}
+        request = urllib.request.Request(self.base + "/api/ip",
+            data=json.dumps({"platform": "bilibili", "config": config}).encode(),
+            headers={"X-CSRF-Token": self.server.csrf_token, "Content-Type": "application/json"})
+        with mock.patch.object(http_client, "lookup_exit_ip", return_value=("1.2.3.4", "HK")) as lookup:
+            with urllib.request.urlopen(request, timeout=5) as resp:
+                result = json.load(resp)
+        client = lookup.call_args.args[0]
+        self.assertEqual(client.active_proxy, "http://localhost:2222")
+        self.assertFalse(client.session.cookies)
+        self.assertFalse(result["blocked"])
+
     def test_reports_ok_region(self):
         with mock.patch.object(
             http_client, "lookup_exit_ip", return_value=("5.6.7.8", "US")

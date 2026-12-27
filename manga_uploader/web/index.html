@@ -350,11 +350,25 @@ try {
 
                 <!-- B站专栏形态模拟：标题 → 作者 → 正文 → 图流（绑定编辑框，输入即更新） -->
                 <div class="pv-post">
+                  <template v-if="previewArticle(ch)">
+                    <div class="pv-post-title">{{ ch.key === 'root' ? platformContent.bilibili.title || metaForm.title : ch.biliTitle }}</div>
+                    <p class="pv-post-desc" v-for="(line, i) in (ch.key === 'root' ? platformContent.bilibili.description : ch.biliBody || '').split('\n').filter(Boolean)" :key="i">{{ line }}</p>
+                    <div v-if="ch.credits?.length" class="pv-credits">
+                      <p v-for="([role, name, url, account, face], i) in ch.credits" :key="i">
+                        <span v-if="role">{{ role }}：</span><a v-if="url && !account" :href="url" target="_blank" rel="noopener noreferrer">{{ name }}</a><span v-else>{{ name }}</span>
+                        <a v-if="account" class="staff-chip" :href="url" target="_blank" rel="noopener noreferrer">
+                          <img v-if="face" :src="face" referrerpolicy="no-referrer" alt="">{{ account }}
+                        </a>
+                      </p>
+                    </div>
+                  </template>
+                  <template v-else>
                   <div class="pv-post-title">{{ metaForm.title || ch.title }}</div>
                   <div v-if="(summary.meta||{}).author || ch.author" class="pv-post-author">
                     <span class="pv-avatar">{{ (((summary.meta||{}).author || ch.author) || "?")[0] }}</span>{{ (summary.meta||{}).author || ch.author }}
                   </div>
                   <p v-if="metaForm.description || ch.description" class="pv-post-desc">{{ metaForm.description || ch.description }}</p>
+                  </template>
                   <div class="pv-flow">
                     <template v-for="(pgName, i) in ch.pages" :key="ch.key + ':' + i">
                       <figure class="pv-fig" @contextmenu.prevent="openPageMenu($event, ch, i, pgName)">
@@ -503,7 +517,7 @@ try {
             </button>
             <button v-if="card.qr" class="btn btn-ghost btn-sm" @click="qrLogin(card)">扫码登录</button>
             <button v-if="card.key === 'bilibili'" class="btn btn-ghost btn-sm" @click="biliListsOpen(card)">选择/新建文集…</button>
-            <button v-if="card.key === 'ehentai'" class="btn btn-ghost btn-sm" :disabled="busy"
+            <button class="btn btn-ghost btn-sm" :disabled="busy"
                     @click="checkExitIp(card)">检测出口 IP</button>
             <button v-if="card.field_map" class="btn btn-ghost btn-sm" @click="fieldMapOpen(card.key)">上传表单填写…</button>
             <button class="btn btn-ghost btn-sm" @click="pasteCookie(card)">粘贴整段 Cookie</button>
@@ -558,8 +572,19 @@ try {
             </button>
             <button v-if="expanded['advanced-' + card.key]" class="btn btn-sm" @click="resetPlatform(card)">恢复本平台高级默认值</button>
           </div>
-          <p class="hint-text">代理<b>全自动</b>：国内站优先直连、直连不通自动换系统代理；e-hentai 优先系统代理、
-            不通再退直连。哪条通走哪条，日志里会写当前路径，不用填地址。</p>
+          <div class="edit-grid" style="margin-top:12px">
+            <div class="field">
+              <label class="field-label" :for="'network-'+card.key">本平台网络模式</label>
+              <select class="input" :id="'network-'+card.key" v-model="config.platforms[card.key].settings.network_mode">
+                <option value="">跟随全局 · {{ networkModes[config.common.network_mode] }}</option>
+                <option v-for="(name, mode) in networkModes" :key="mode" :value="mode">{{ name }}</option>
+              </select>
+            </div>
+            <div class="field" v-if="usesProxy(config.platforms[card.key].settings.network_mode)">
+              <label class="field-label">本平台 HTTP / 混合代理地址</label>
+              <input class="input" v-model.trim="config.platforms[card.key].settings.proxy_url" placeholder="留空使用全局地址或系统代理">
+            </div>
+          </div>
           <p class="hint-text">{{ card.hint }}</p>
           <div v-if="statuses[card.key] && statuses[card.key].length" class="check-status">
             <span v-for="s in statuses[card.key]" :key="s.message" :class="s.ok ? 'ok' : 'bad'">{{ s.ok ? '✓' : '✗' }} {{ s.message }}</span>
@@ -615,6 +640,33 @@ try {
         </div>
         <button class="btn" :disabled="busy" @click="saveConfig">保存配置</button>
       </header>
+
+      <div class="card">
+        <div class="card-head">
+          <h2>本机发布网络</h2>
+          <button class="btn btn-sm" @click="loadSystemProxy">刷新系统代理</button>
+        </div>
+        <div class="card-body">
+          <div class="edit-grid">
+            <div class="field">
+              <label class="field-label" for="network-mode">全局网络模式</label>
+              <select id="network-mode" class="input" v-model="config.common.network_mode">
+                <option v-for="(name, mode) in networkModes" :key="mode" :value="mode">{{ name }}</option>
+              </select>
+            </div>
+            <div class="field" v-if="usesProxy(config.common.network_mode)">
+              <label class="field-label" for="network-url">HTTP / 混合代理地址（留空使用系统代理）</label>
+              <input id="network-url" class="input" v-model.trim="config.common.proxy_url" placeholder="例如 http://127.0.0.1:7890">
+            </div>
+          </div>
+          <p class="hint-text">系统代理 · {{ autoProxyText }}</p>
+          <p v-if="config.common.network_mode === 'proxy' && !config.common.proxy_url && !systemProxyUrl" class="danger-text">
+            未检测到系统代理，请填入代理软件的 HTTP / 混合端口地址，否则无法发布。
+          </p>
+          <p class="hint-text">校园网不能直连时选「仅用代理」。只有虚拟网卡时选「系统路由」，并在 VPN 中确认目标域名走代理节点。程序无法强制 VPN 的分流规则。</p>
+          <p class="hint-text">在「平台账号」可单独调整并检测出口 IP。云端任务使用服务器网络。改完请点「保存配置」。</p>
+        </div>
+      </div>
 
       <div class="card">
         <div class="card-head">
@@ -711,20 +763,7 @@ try {
               <label class="field-label">平台间/图片间隔 (秒)</label>
               <input type="number" min="0" step="0.5" v-model.number="config.common.interval_seconds" class="input">
             </div>
-            <div class="field field-wide">
-              <label class="field-label">当前代理（自动选择，无需设置）
-                <span class="field-hint">直连 ↔ 系统代理，哪条通走哪条；失败自动切换</span></label>
-              <div class="input-row">
-                <input type="text" class="input" :value="autoProxyText" disabled>
-                <button class="btn btn-ghost" :disabled="busy" @click="checkExitIp({key: 'ehentai'})">看出口 IP</button>
-              </div>
-            </div>
           </div>
-          <p class="hint-text">
-            <strong>代理全自动，不用填任何东西：</strong>国内站（B 站 / 贴吧 / 小黑盒 / 再漫画）优先直连，
-            直连被掐（SSL EOF、连接重置）自动换系统代理重试；e-hentai 优先系统代理、不行再退直连。
-            开了梯子也不用改设置——程序自己挑能用的那条路。
-          </p>
         </div>
       </div>
 
@@ -959,16 +998,11 @@ try {
 
       <h3>网络与代理</h3>
       <ul>
-        <li><b>默认不用调：</b>B站 / 贴吧 / 小黑盒 / 再漫画直连，e-hentai 自动用系统代理
-          （Clash、v2ray 等软件里开「系统代理」即可，不用填端口）。</li>
-        <li>要单独改某个平台：在「平台账号」展开该平台卡片，底部有
-          「自动使用系统代理」开关和「手动代理 URL」。都不填 = 直连；开开关 = 系统代理；
-          填 URL = 只用这个代理。每个平台各管各的，互不影响。</li>
+        <li>在「设置 → 本机发布网络」选择全局模式，平台账号卡片可单独覆盖。默认保留原有自动选路。</li>
+        <li>仅用代理时，优先使用指定地址，留空则检测系统代理。系统路由只使用操作系统网络，需自行开启 TUN 并检查分流。</li>
         <li>e-hentai 卡片上的「检测出口 IP」可以看当前实际走的是哪个地区的节点；
           上传前也会自动查一次，<b>发现是香港节点会提示换欧美 IP</b>（香港节点容易被 Cloudflare 拦成 403）。
           这个检查可在 e-hentai 设置里用 <code>ip_check: false</code> 关掉。</li>
-        <li>「设置 → 网络」里那个备用代理只在<b>系统代理检测不到</b>时给 e-hentai 兜底，平时留空即可。
-          国内平台走海外代理容易触发风控，默认不推荐。</li>
         <li>上传失败请在任务中心导出脱敏诊断包。原始网页可能带有个人信息，请勿直接分享。</li>
         <li>如果同时开了多个服务实例（例如 8970 与 8971），请关掉旧实例只留最新一个，避免新版页面配旧版后端。</li>
       </ul>
@@ -1243,13 +1277,34 @@ try {
               「保存名单」或「插入 / 替换」时一起存进 manga.json，重开面板自动恢复。
             </p>
           </div>
-          <div v-for="(row, i) in staffRows" :key="i" class="staff-row">
+          <p class="staff-hint">在名字下方输入 @昵称 搜索 B 站账号。选择后保留原署名，名字为空时自动填入昵称。账号仅用于专栏，不印在图片上。</p>
+          <div v-for="(row, i) in staffRows" :key="i" class="staff-entry">
+            <div class="staff-row">
             <input v-model="row[0]" class="input staff-role" placeholder="职位" @input="renderStaffPreview">
             <span class="staff-colon">：</span>
             <input v-model="row[1]" class="input staff-name" placeholder="名字" @input="renderStaffPreview">
-            <button class="staff-row-del" title="删掉这行" @click="staffRows.splice(i, 1); renderStaffPreview()">🗑</button>
+            <button class="staff-row-del" title="删掉这行" @click="stopStaffSearch(); staffRows.splice(i, 1); renderStaffPreview()">🗑</button>
+            </div>
+            <div v-if="row[3]" class="staff-row">
+              <a class="staff-chip" :href="row[2]" target="_blank" rel="noopener noreferrer">
+                <img v-if="row[4]" :src="row[4]" referrerpolicy="no-referrer" alt="">{{ row[3] }}
+              </a>
+              <small>UID {{ row[2].split('/').pop() }}</small>
+              <button class="btn btn-ghost btn-sm" @click="row.splice(2,3,'')">移除</button>
+            </div>
+            <input v-else v-model.trim="row[2]" class="input staff-space" :aria-label="'第' + (i+1) + '行 B站空间'"
+                   placeholder="@昵称搜索，或填空间网址 / UID（选填）" autocomplete="off"
+                   @input="!$event.isComposing && searchStaff(row)" @focus="searchStaff(row)" @keydown="staffKey($event,row)">
+            <div v-if="staffSearch.row === row" class="staff-results">
+              <span v-if="staffSearch.message" role="status">{{ staffSearch.message }}</span>
+              <button v-for="(user, j) in staffSearch.users" :key="user.uid" class="staff-hit"
+                      :class="{active:j === staffSearch.index}" @click="pickStaff(row,user)">
+                <img v-if="user.face" :src="user.face" referrerpolicy="no-referrer" alt="">
+                <span>{{ user.name }}</span><small>UID {{ user.uid }}</small>
+              </button>
+            </div>
           </div>
-          <button class="btn btn-ghost btn-sm" @click="staffRows.push(['', '']); renderStaffPreview()">＋ 加一行</button>
+          <button class="btn btn-ghost btn-sm" @click="staffRows.push(['', '', '']); renderStaffPreview()">＋ 加一行</button>
           <button class="btn btn-ghost btn-sm" @click="fillStaffTemplate" title="填入图源/修图/翻译/嵌字/校对 5 行常用职位">
             填入常用职位
           </button>

@@ -112,7 +112,7 @@ class Runner:
                 publisher = self.make_publisher(name)
                 results.append(publisher.check())
                 if getattr(publisher, "http", None):
-                    self.routes[name] = "代理" if publisher.http.active_proxy else "直连"
+                    self.routes[name] = publisher.http.active_proxy_label
             except Exception as exc:
                 results.append(CheckResult(name, False, f"检查过程出错：{exc}"))
             finally:

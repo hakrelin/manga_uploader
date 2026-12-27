@@ -148,6 +148,19 @@ class TestUpsertStaffPage(unittest.TestCase):
             ["001.jpg", "001staff.png", "002.jpg", "003.jpg", "004.jpg", "005.jpg"],
         )
 
+    def test_staff_spaces_round_trip(self):
+        _make_comic(self.root, ["001.jpg"])
+        write_staff_rows(self.root, "root", [["校对", "甲"], ["翻译", "乙", "UID:123"],
+                                             ["修图", "丙", "https://space.bilibili.com/456/video?x=1"]])
+        rows = read_staff_rows(self.root, "root")["rows"]
+        self.assertEqual(rows, [["校对", "甲"], ["翻译", "乙", "https://space.bilibili.com/123"],
+                                ["修图", "丙", "https://space.bilibili.com/456"]])
+        self.assertEqual(load_chapters(self.root, strict=False)[0].raw["staff"]["rows"], rows)
+        for bad in ["https://space.bilibili.com.evil.org/123", "javascript:alert(1)", "UID0"]:
+            with self.assertRaisesRegex(ValueError, "第 1 行"):
+                write_staff_rows(self.root, "root", [["翻译", "甲", bad]])
+        self.assertEqual(read_staff_rows(self.root, "root")["rows"], rows)
+
     def test_empty_staff_rows_stay_empty(self):
         """清空名单后重开不应又被默认职位模版顶回来。"""
         _make_comic(self.root, ["001.jpg", "002.jpg"])

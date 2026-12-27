@@ -1021,6 +1021,22 @@ html, body {
   transition: color 0.15s, border-color 0.15s;
 }
 .staff-step:hover { color: var(--accent); border-color: var(--accent); }
+.staff-entry { display: grid; gap: 6px; padding-bottom: 8px; border-bottom: 1px solid var(--border); }
+.staff-space { font-size: 13px; }
+.staff-results { max-height: 180px; overflow: auto; font-size: 12px; color: var(--text-2); }
+.staff-hit, .staff-chip {
+  display: inline-flex; align-items: center; gap: 6px; color: var(--text);
+  font-size: 13px; border: 0; cursor: pointer; overflow-wrap: anywhere;
+}
+.staff-hit { width: 100%; padding: 7px; background: transparent; text-align: left; }
+.staff-hit.active, .staff-hit:hover { background: var(--surface-3); color: var(--accent); }
+.staff-hit small { margin-left: auto; white-space: nowrap; }
+.staff-chip { background: var(--surface-2); padding: 3px 9px 3px 5px; border-radius: 18px; vertical-align: middle; text-decoration: none; }
+.staff-chip img, .staff-hit img { border-radius: 50%; width: 22px; height: 22px; object-fit: cover; }
+.pv-credits { max-width: 720px; margin: 0 auto 22px; border-top: 1px solid var(--border); }
+.pv-credits p { margin: 18px 0; line-height: 1.8; overflow-wrap: anywhere; }
+.pv-credits a { color: var(--accent); text-decoration: none; }
+.pv-credits a:hover { text-decoration: underline; }
 .staff-row { display: flex; align-items: center; gap: 6px; }
 .staff-role { width: 96px; flex: none; }
 .staff-name { flex: 1; min-width: 0; }

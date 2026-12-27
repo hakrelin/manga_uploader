@@ -38,8 +38,8 @@ class CommonConfig:
     parallel: bool = False
     verbose: bool = False
     log_file: Optional[str] = None
-    # 代理：全自动（直连 ↔ 系统代理，失败自动换路）。这两个字段只为兼容老配置保留：
-    # proxy_url 会作为候选之一参与自动选路，use_system_proxy 已不再影响任何行为。
+    # auto 保留旧版候选顺序；proxy 禁止退回直连；tun 交给操作系统路由。
+    network_mode: str = "auto"
     proxy_url: str = ""
     use_system_proxy: bool = False
     # 罗马音 AI 转换（OpenAI 兼容接口；空 api_key 时自动回退本地 pykakasi）

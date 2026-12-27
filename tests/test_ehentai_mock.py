@@ -173,6 +173,10 @@ class TestEhentaiConnectErrors(unittest.TestCase):
     """连不上境外站时，报错要直接告诉用户「去配代理」，而不是丢一串 requests 堆栈。"""
 
     def setUp(self):
+        # 模拟站点测试不访问外部 IP 服务，地区判定另有独立测试。
+        lookup = mock.patch("manga_uploader.http_client.lookup_exit_ip", return_value=("192.0.2.1", "US"))
+        lookup.start()
+        self.addCleanup(lookup.stop)
         self.tmp = tempfile.TemporaryDirectory()
         # 这些用例断言的是“没有代理时的提示”，别让跑测试的机器上的系统代理影响结果
         patcher = mock.patch(
@@ -302,6 +306,10 @@ class TestEhentaiPublisherMock(unittest.TestCase):
         _Handler.progress_calls = 0
         _Handler.progress_cookies = []
         _Handler.upload_delay = 0.0
+        # 模拟站点测试不访问外部 IP 服务，地区判定另有独立测试。
+        lookup = mock.patch("manga_uploader.http_client.lookup_exit_ip", return_value=("192.0.2.1", "US"))
+        lookup.start()
+        self.addCleanup(lookup.stop)
         self.tmp = tempfile.TemporaryDirectory()
 
     def tearDown(self):
@@ -794,6 +802,10 @@ class TestEhentaiPublishReallyHappens(unittest.TestCase):
         _UnpublishedHandler.unpublished_rounds = 1
         _UnpublishedHandler.page_html = UPLOAD_HTML
         _UnpublishedHandler.redirect_url = ""
+        # 模拟站点测试不访问外部 IP 服务，地区判定另有独立测试。
+        lookup = mock.patch("manga_uploader.http_client.lookup_exit_ip", return_value=("192.0.2.1", "US"))
+        lookup.start()
+        self.addCleanup(lookup.stop)
         self.tmp = tempfile.TemporaryDirectory()
 
     def tearDown(self):

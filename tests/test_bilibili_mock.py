@@ -319,6 +319,53 @@ class TestBilibiliPublisherMock(unittest.TestCase):
         submit_data = parse_qs(submits[0]["body"].decode("utf-8"))
         self.assertEqual(submit_data["aid"][0], "101")
 
+    def test_article_links_staff_before_images(self):
+        chapter = _make_chapter(Path(self.tmp.name), {"description": "自定义简介"})
+        chapter.raw["staff"] = {"rows": [
+            ["图源", "甲 & 乙", "https://space.bilibili.com/123?spm_id_from=test"],
+            ["翻译", "小明"], ["嵌字", ""], ["校对", "<乙>", "456"],
+        ]}
+        publisher = self._publisher({"publish_mode": "article"})
+        preview = "\n".join(publisher.full_preview(chapter))
+        self.assertIn("图源：甲 & 乙 https://space.bilibili.com/123", preview)
+        result = publisher.publish(chapter)
+        self.assertEqual(result.status, "ok", result.message)
+        for endpoint in ("/draft", "/submit"):
+            content = parse_qs(self._last_posts(endpoint)[0]["body"].decode())["content"][0]
+            self.assertTrue(content.startswith(
+                '<p>自定义简介</p><hr/><p>图源：<a href="https://space.bilibili.com/123">甲 &amp; 乙</a></p>'
+                '<p>翻译：小明</p><p>校对：<a href="https://space.bilibili.com/456">&lt;乙&gt;</a></p><figure'
+            ))
+        self.assertNotIn("小明", publisher._body_text(chapter))
+
+    def test_staff_search_card_separate_from_alias(self):
+        from manga_uploader.staff_credits import search_users
+        from unittest.mock import patch
+        face = "https://i0.hdslb.com/bfs/face/test.jpg"
+        with patch("manga_uploader.staff_credits.HttpClient") as client:
+            client.return_value.get_json.return_value = {"code": 0, "data": {"result": [
+                {"mid": 123, "uname": "<em>User</em>", "upic": face},
+                {"mid": 456, "uname": "Another", "upic": "https://example.org/untrusted"},
+            ]}}
+            users = search_users("@User")
+            self.assertEqual(users[0], {"uid": "123", "name": "User", "face": face})
+            self.assertEqual(users[1]["face"], "")
+        chapter = _make_chapter(Path(self.tmp.name))
+        chapter.raw["staff"] = {"rows": [["修图", "署名", "123", "User & Co", face]]}
+        content = self._publisher()._article_content(chapter, [])
+        self.assertIn('修图：署名 <a href="https://space.bilibili.com/123"', content)
+        self.assertIn('data-link-type="44" data-biz-id="123"', content)
+        self.assertIn('src="' + face + '"', content)
+        self.assertIn("User &amp; Co</a>", content)
+
+    def test_staff_invalid_manual_link_is_plain_text(self):
+        chapter = _make_chapter(Path(self.tmp.name))
+        chapter.raw["staff"] = {"rows": [["翻译", "名字", "javascript:alert(1)"]]}
+        publisher = self._publisher({"publish_mode": "article"})
+        self.assertIn("<p>翻译：名字</p>", publisher._article_content(chapter, []))
+        chapter.raw["staff"]["rows"] = [["图源", ""]]
+        self.assertNotIn("<hr", publisher._article_content(chapter, []))
+
     def test_article_splits_when_over_max(self):
         chapter = _make_chapter(Path(self.tmp.name))
         result = self._publisher(

@@ -27,6 +27,7 @@ from .config import (
     PlatformConfig,
 )
 from .meta_store import atomic_write, serialized
+from .staff_credits import clean_rows
 from .comic import META_FILES, find_meta_file, load_chapters, read_meta
 from .browser_login import LOGIN_SPECS as BROWSER_LOGIN_SPECS
 from .publishers.ehentai import DEFAULT_FIELD_ROWS
@@ -251,17 +252,6 @@ PLATFORM_CARDS: list[dict[str, Any]] = [
         },
     },
 ]
-
-# 代理不再让用户填：每个平台自动在「直连 ↔ 系统代理」之间选（见 http_client）。
-# 这里只保留一组只读展示项，前端用它显示“当前走的是哪条路径”。
-PROXY_CONTROLS: dict[str, dict[str, Any]] = {}
-
-for _card in PLATFORM_CARDS:
-    # 老配置里可能还留着 use_system_proxy / proxy_url：从卡片控件里去掉，
-    # 页面上不再出现输入框（值仍会被自动选路当作候选项，不会浪费）。
-    _controls = _card.setdefault("controls", {})
-    _controls.pop("use_system_proxy", None)
-    _controls.pop("proxy_url", None)
 
 for _card in PLATFORM_CARDS:
     # 支持「浏览器登录」的平台：前端据此显示「🌐 浏览器登录」按钮
@@ -688,11 +678,7 @@ def read_staff_rows(comic_dir: str | Path, chapter_key: str) -> Optional[dict]:
             return None
         out: dict = {"rows": None, "bg": None, "layout": None}
         if isinstance(staff.get("rows"), list):
-            rows: list[list[str]] = []
-            for row in staff["rows"]:
-                if isinstance(row, (list, tuple)) and len(row) == 2:
-                    rows.append([str(row[0]), str(row[1])])
-            out["rows"] = rows
+            out["rows"] = clean_rows(staff["rows"])
         bg = staff.get("bg")
         if isinstance(bg, int) and bg >= 0:
             out["bg"] = bg
@@ -717,13 +703,7 @@ def write_staff_rows(
     传空 dict（或全是默认值）表示恢复默认，会删掉 staff.layout 字段。
     空名单、无 bg、也无布局覆盖时删 staff 字段。返回行数。
     """
-    clean: list[list[str]] = []
-    for row in rows or []:
-        if isinstance(row, (list, tuple)) and len(row) == 2:
-            role = str(row[0]).strip()
-            name = str(row[1]).strip()
-            if role or name:
-                clean.append([role, name])
+    clean = clean_rows(rows, strict=True)
 
     root = Path(comic_dir)
     meta_file = find_meta_file(root)
@@ -1026,6 +1006,7 @@ def build_app(payload: dict[str, Any]) -> AppConfig:
         parallel=bool(common_raw.get("parallel", False)),
         verbose=bool(common_raw.get("verbose", False)),
         proxy_url=str(common_raw.get("proxy_url") or "").strip(),
+        network_mode=str(common_raw.get("network_mode") or "auto"),
         use_system_proxy=bool(common_raw.get("use_system_proxy", False)),
     )
 
@@ -1244,6 +1225,7 @@ _LIVE_COMMON_KEYS = (
     "ai_prompt",
     "ai_timeout",
     "proxy_url",
+    "network_mode",
     "use_system_proxy",
 )
 
@@ -1501,11 +1483,17 @@ _BILI_QR_WANTED = [
 ]
 
 
-def bilibili_qr_new() -> tuple[Any, str, str]:
+def bilibili_qr_new(app=None) -> tuple[Any, str, str]:
     """创建扫码会话并请求二维码，返回 (session, qr_url, qrcode_key)。"""
     import requests
 
     session = requests.Session()
+    if app:
+        from .http_client import resolve_proxy_candidates
+        url, _ = resolve_proxy_candidates(app.platforms["bilibili"].settings, app.common)[0]
+        session.trust_env = False
+        if url:
+            session.proxies.update(http=url, https=url)
     session.headers.update(
         {
             "User-Agent": _BILI_QR_UA,

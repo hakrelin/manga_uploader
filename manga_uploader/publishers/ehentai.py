@@ -62,10 +62,10 @@ def strip_tags(text: str) -> str:
 # 报错时把“怎么办”直接写进提示，省得用户对着 ConnectTimeoutError 猜。
 CONNECT_HINT = (
     "e-hentai 的上传域名（upload.e-hentai.org）在国内直连通常连不上。"
-    "程序会自动在「系统代理 ↔ 直连」之间选能通的那条，所以先确认："
+    "请在设置里确认网络模式："
     "① 代理软件（Clash/v2ray 等）开着并启用了「系统代理」（程序会自动读到，不用填地址）；"
     "② 如果代理软件用的是 TUN/规则模式但没开系统代理，请打开系统代理或让节点能直连外网。"
-    "国内站（贴吧/B站/小黑盒/再漫画）始终优先直连，不会被这条影响。"
+    "可在平台账号中单独指定本平台的网络模式。"
 )
 
 NODE_HINT = "请使用欧美节点上传；香港节点可能触发 Cloudflare 拦截（403）。"
@@ -117,6 +117,10 @@ def _connect_hint(client: HttpClient, exc: BaseException) -> str:
             "以及它的 HTTP/混合端口是否变化。"
             "若程序运行在服务器/容器里，127.0.0.1 指的是运行程序的环境。"
         )
+        if len(client._routes) == 1:
+            route = f"当前请求走的是代理：{endpoint}，不会回退直连。请检查代理端口及分流规则。"
+    elif client.active_proxy_label == "系统路由（TUN）":
+        route = "正在使用系统路由，请检查虚拟网卡和上传域名的分流规则。"
     else:
         route = "当前请求走的是直连（没检测到系统代理）。" + CONNECT_HINT
     detail = str(exc).lower()
@@ -618,7 +622,11 @@ class EhentaiPublisher(BasePublisher):
         """
         from ..http_client import lookup_exit_ip
 
-        return lookup_exit_ip(self.http)
+        client = HttpClient(proxy_candidates=[(self.proxy_url, self.http.active_proxy_label)], retries=0)
+        try:
+            return lookup_exit_ip(client)
+        finally:
+            client.close()
 
     def _node_hint(self) -> str:
         """出口 IP 在香港时给一句提示（不拦上传，只提醒换节点）。

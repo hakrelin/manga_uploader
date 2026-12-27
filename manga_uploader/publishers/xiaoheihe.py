@@ -1223,9 +1223,10 @@ class XiaoheihePublisher(BasePublisher):
         #    小黑盒图床是国内腾讯云：如果这条连接走了代理节点，常见
         #    “SSLError: UNEXPECTED_EOF_WHILE_READING”，帖子最后就没东西发出去。
         #    所以先探一次这条域名走哪条路径能通，再用**当前生效的路径**上传；
-        #    失败会自动换路径 + 重试，仍不行才报错并提示改用直连。
+        #    失败时仅在当前网络模式允许的路径内重试。
         import logging as _logging
 
+        import requests
         from qcloud_cos import CosConfig, CosS3Client
         from qcloud_cos.cos_exception import CosServiceError
 
@@ -1237,18 +1238,19 @@ class XiaoheihePublisher(BasePublisher):
         attempts = max(1, int(self.cfg.get("upload_attempts", 3) or 3))
         for attempt in range(1, attempts + 1):
             proxy = self.http.active_proxy
-            cos_client = CosS3Client(
-                CosConfig(
-                    Region=region,
-                    SecretId=secret_id,
-                    SecretKey=secret_key,
-                    Token=session_token,
-                    Scheme="https",
-                    Proxies={"http": proxy, "https": proxy} if proxy else None,
-                )
+            cos_config = CosConfig(
+                Region=region,
+                SecretId=secret_id,
+                SecretKey=secret_key,
+                Token=session_token,
+                Scheme="https",
+                Proxies={"http": proxy, "https": proxy} if proxy else None,
             )
             try:
-                with open(page.path, "rb") as fh:
+                # 隔离环境变量代理，也不要把小黑盒登录 Cookie 发给 COS。
+                with requests.Session() as session, open(page.path, "rb") as fh:
+                    session.trust_env = False
+                    cos_client = CosS3Client(cos_config, session=session)
                     cos_client.put_object(
                         Bucket=bucket,
                         Key=key.lstrip("/"),
@@ -1277,9 +1279,8 @@ class XiaoheihePublisher(BasePublisher):
                     "小黑盒图片上传到 CDN 失败（网络被中断）："
                     f"{exc}\n"
                     f"上传域名：{cos_host}\n"
-                    "已经自动换过网络路径（直连/系统代理）还是传不上去："
-                    "请检查代理软件的规则是否把 *.myqcloud.com 也走了节点，"
-                    "或在「平台账号 → 小黑盒」里把代理设为直连后重试；"
+                    f"当前路径：{self.http.active_proxy_label}。请检查 *.myqcloud.com 的分流规则，"
+                    "或在「平台账号 → 小黑盒」中切换网络模式；"
                     "也可以把 settings.upload_attempts 调大。"
                 ) from exc
 

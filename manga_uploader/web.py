@@ -29,7 +29,8 @@ from urllib.parse import parse_qs, unquote, urlparse
 
 from . import build_stamp
 from . import composer, meta_store
-from .comic import find_meta_file, load_chapters, read_meta
+from .staff_credits import article_credits, search_users
+from .comic import find_meta_file, load_chapters, platform_meta, read_meta
 from .config import (
     AppConfig,
     CommonConfig,
@@ -801,6 +802,8 @@ class WebHandler(BaseHTTPRequestHandler):
             from .http_client import detect_system_proxy
 
             url = detect_system_proxy()
+            if url and any(mark in url for mark in ("@", "?", "#")):
+                url = "已检测到系统代理（地址已隐藏）"
             self._json(200, {"url": url})
         elif path == "/api/ip":
             self._api_exit_ip(parse_qs(parsed.query))
@@ -872,7 +875,7 @@ class WebHandler(BaseHTTPRequestHandler):
             )
             return
         try:
-            session, qr_url, qrcode_key = bilibili_qr_new()
+            session, qr_url, qrcode_key = bilibili_qr_new(build_app(self._load_payload()))
         except Exception as exc:
             self._json(200, {"ok": False, "error": f"获取二维码失败：{exc}"})
             return
@@ -1178,6 +1181,9 @@ class WebHandler(BaseHTTPRequestHandler):
             self._api_retry_single()
         elif path in ("/api/single", "/api/single-review"):
             self._api_single_publish(review_only=path == "/api/single-review")
+        elif path == "/api/ip":
+            data = self._read_json()
+            self._api_exit_ip({"platform": [data.get("platform")]}, data.get("config"))
         elif path == "/api/check":
             self._api_check()
         elif path == "/api/accounts":
@@ -1216,6 +1222,21 @@ class WebHandler(BaseHTTPRequestHandler):
             self._api_tail_add()
         elif path == "/api/bcover":
             self._api_bcover()
+        elif path == "/api/bilibili/staff-search":
+            data = self._read_json()
+            keyword = data.get("keyword")
+            try:
+                from .http_client import resolve_proxy_candidates
+                app = build_app(data.get("config") or self._load_payload())
+                bili = app.platforms["bilibili"]
+                routes = resolve_proxy_candidates(bili.settings, app.common)
+                users = search_users(keyword, bili.cookies, routes)
+            except ValueError as exc:
+                self._json(400, {"error": str(exc)})
+            except Exception:
+                self._json(502, {"error": "B 站搜索暂不可用，请检查 B 站登录状态或直接填写 UID"})
+            else:
+                self._json(200, {"users": users})
         elif path == "/api/bilibili/lists":
             self._api_bilibili_lists()
         elif path == "/api/bilibili/list-create":
@@ -1810,19 +1831,26 @@ class WebHandler(BaseHTTPRequestHandler):
             self.server.state.ring.append("ERROR", f"配置预设操作失败：{exc}")
             self._json(500, {"error": f"操作失败：{exc}"})
 
-    def _api_exit_ip(self, query: dict[str, list[str]]) -> None:
+    def _api_exit_ip(self, query: dict[str, list[str]], config=None) -> None:
         """查某个平台实际走代理后的出口 IP / 地区（用来确认 e-hentai 节点）。"""
         from .http_client import BLOCKED_UPLOAD_COUNTRIES, lookup_exit_ip
 
+        from .http_client import HttpClient, resolve_proxy_candidates, OVERSEAS_PLATFORMS
+
         key = str((query.get("platform") or ["ehentai"])[0] or "ehentai").strip().lower()
         try:
-            app = build_app(self._load_payload())
-            publisher = Runner(app).make_publisher(key)
-        except Exception as exc:  # noqa: BLE001
+            app = build_app(config or self._load_payload())
+            if key not in PLATFORM_CLASSES:
+                raise ValueError("未知平台")
+            routes = resolve_proxy_candidates(app.platforms[key].settings, app.common,
+                                              prefer_direct=key not in OVERSEAS_PLATFORMS)
+            # IP 查询服务不应接收任何发布账号的 Cookie。
+            client = HttpClient(proxy_candidates=routes, retries=0)
+        except Exception as exc:
             self._json(400, {"ok": False, "error": f"平台不可用：{exc}"})
             return
         try:
-            ip, country = lookup_exit_ip(publisher.http)
+            ip, country = lookup_exit_ip(client)
         except Exception as exc:  # noqa: BLE001
             self._json(
                 200,
@@ -1832,7 +1860,9 @@ class WebHandler(BaseHTTPRequestHandler):
                 },
             )
             return
-        note = BLOCKED_UPLOAD_COUNTRIES.get(country or "", "")
+        finally:
+            client.close()
+        note = BLOCKED_UPLOAD_COUNTRIES.get(country or "", "") if key == "ehentai" else ""
         self._json(
             200,
             {
@@ -1842,7 +1872,7 @@ class WebHandler(BaseHTTPRequestHandler):
                 "country": country,
                 "note": note,
                 "blocked": bool(note),
-                "proxy": getattr(publisher, "proxy_note", ""),
+                "proxy": client.active_proxy_label,
             },
         )
 
@@ -2458,19 +2488,22 @@ class WebHandler(BaseHTTPRequestHandler):
             self._json(400, {"error": "缺少漫画目录"})
             return
         if not isinstance(rows, list):
-            self._json(400, {"error": "rows 必须是 [[职位, 名字], …]"})
+            self._json(400, {"error": "名单每行需填写职位、名字，可选填 B 站空间"})
             return
         if not isinstance(bg, int):
             bg = None
         try:
             count = write_staff_rows(comic_dir, chapter_key, rows, bg, layout)
+        except ValueError as exc:
+            self._json(400, {"error": str(exc)})
+            return
         except Exception as exc:
             self._json(500, {"error": f"保存 staff 名单失败：{exc}"})
             return
         self.server.state.ring.append(
             "INFO", f"已保存 staff 名单：{Path(comic_dir).name}（{chapter_key}，{count} 行）"
         )
-        self._json(200, {"ok": True, "rows": count})
+        self._json(200, {"ok": True, "rows": count, "credits": article_credits({"staff": {"rows": rows}})})
 
     def _api_apply_edits(self) -> None:
         """检查点：把前端带来的页面全体副本物化落盘（动文件 + 写 manga.json 页序）。
@@ -2719,6 +2752,10 @@ def _preview_struct(preview) -> list[dict[str, Any]]:
                 "author": chapter.author,
                 "description": chapter.description,
                 "page_count": len(chapter.pages),
+                "credits": article_credits(chapter.raw),
+                "biliMode": platform_meta(chapter, "bilibili").get("publish_mode"),
+                "biliTitle": composer.platform_title(chapter, "bilibili"),
+                "biliBody": composer.platform_body(chapter, "bilibili"),
                 "pages": [p.name for p in chapter.pages],
                 "platforms": [
                     {"key": name, "lines": [str(line) for line in lines]}

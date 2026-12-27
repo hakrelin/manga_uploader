@@ -41,6 +41,7 @@ from urllib.parse import quote
 
 from ..models import Chapter, CheckResult, PublishResult
 from .. import composer
+from ..staff_credits import article_credits
 from ..util import chunk_list
 from .base import BasePublisher, CaptchaRequiredError, PublisherError
 
@@ -506,8 +507,11 @@ class BilibiliPublisher(BasePublisher):
                 lines.append("正文文本（会转成 <p>…</p>）：")
                 for part in body.splitlines() or [body]:
                     lines.append("  " + part)
-            else:
+            elif not article_credits(chapter.raw):
                 lines.append("（无简介文本，正文只有插图）")
+            for role, name, url, account, _ in article_credits(chapter.raw):
+                lines.append((role + "：" if role else "") + name +
+                             (" @" + account if account else "") + (" " + url if url else ""))
             # 预览只列索引与原文件信息，不真实跑图片压缩（发布时才处理，慢且改图）
             pages = chapter.pages
             lines.append(
@@ -690,6 +694,20 @@ class BilibiliPublisher(BasePublisher):
             if not line:
                 continue
             parts.append(f"<p>{html.escape(line)}</p>")
+        credits = article_credits(chapter.raw)
+        if parts and credits:
+            parts.append("<hr/>")
+        for role, name, url, account, face in credits:
+            prefix = html.escape(role) + "：" if role else ""
+            label = html.escape(name)
+            if url and account:
+                uid = url.rsplit("/", 1)[-1]
+                avatar = f'<img src="{face}" width="20" height="20" alt=""/>' if face else ""
+                label += (f' <a href="{url}" data-link-type="44" data-biz-id="{uid}">'
+                          f'{avatar}{html.escape(account)}</a>')
+            elif url:
+                label = f'<a href="{url}">{label}</a>'
+            parts.append(f"<p>{prefix}{label}</p>")
         if not parts:
             parts.append("<p><br/></p>")
         for url in urls:

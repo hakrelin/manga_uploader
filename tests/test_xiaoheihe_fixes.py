@@ -477,9 +477,10 @@ class XiaoheiheOverflowCommentTest(unittest.TestCase):
         resp.text = ""
         return resp
 
-    def _upload_with(self, put):
+    def _upload_with(self, put, **settings):
         """跑一次 _upload_page：INFO/TOKEN/CALLBACK 走 mock，COS 上传用 put()。"""
-        pub = self._plain_publisher(upload_attempts=3)
+        pub = self._plain_publisher(upload_attempts=3, **settings)
+        pub.http.ensure_route = mock.Mock(return_value=pub.http.active_proxy)
         responses = [
             self._resp({"status": "ok", "result": {
                 "keys": ["web/any/2026/11/02/x.png"], "bucket": "imgheybox-1251007209",
@@ -511,15 +512,26 @@ class XiaoheiheOverflowCommentTest(unittest.TestCase):
         self.assertEqual(calls["n"], 3)
         self.assertEqual(uploaded.url, "https://img.example/x.png")
 
-    def test_cos_failure_message_says_use_direct_connection(self):
-        """一直失败时要给“关代理直连”的可操作提示，而不是一串 SSL 堆栈。"""
+    def test_cos_failure_reports_current_route(self):
         from requests.exceptions import SSLError
 
         with self.assertRaises(Exception) as ctx:
             self._upload_with(SSLError("EOF occurred in violation of protocol"))
         text = str(ctx.exception)
-        self.assertIn("直连", text)
+        self.assertIn("当前路径", text)
+        self.assertIn("网络模式", text)
         self.assertIn("myqcloud.com", text)
+
+    def test_cos_proxy_only_keeps_proxy_on_every_attempt(self):
+        from requests.exceptions import SSLError
+        import qcloud_cos
+
+        url = "http://localhost:7890"
+        with mock.patch.object(qcloud_cos, "CosConfig") as cfg:
+            with self.assertRaisesRegex(Exception, "指定代理"):
+                self._upload_with(SSLError("EOF"), network_mode="proxy", proxy_url=url)
+        self.assertEqual([call.kwargs["Proxies"] for call in cfg.call_args_list],
+                         [{"http": url, "https": url}] * 3)
 
     def test_cos_failure_switches_route_to_proxy(self):
         """COS 直连被掐断时，自动换到系统代理那条路径再传（不用用户改设置）。"""

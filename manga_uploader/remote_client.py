@@ -235,9 +235,19 @@ def selected_config(config: dict, platforms: list[str]) -> dict:
     """云端仅需要本次选中的平台和发布参数。"""
     allowed = {"timeout", "retries", "interval_seconds", "max_width", "max_height",
                "quality", "max_bytes_mb", "parallel", "dry_run", "verbose"}
+    selected = {}
+    for key, item in (config.get("platforms") or {}).items():
+        if key not in platforms:
+            continue
+        # 本地 TUN、代理端口和凭证不能带到云端。调度器按服务器配置选路。
+        block = dict(item)
+        if isinstance(block.get("settings"), dict):
+            block["settings"] = {k: v for k, v in block["settings"].items()
+                                 if k not in ("network_mode", "proxy_url", "use_system_proxy")}
+        selected[key] = block
     return {
         "common": {k: v for k, v in (config.get("common") or {}).items() if k in allowed},
-        "platforms": {k: v for k, v in (config.get("platforms") or {}).items() if k in platforms},
+        "platforms": selected,
     }
 
 

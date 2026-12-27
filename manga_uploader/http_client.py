@@ -7,6 +7,7 @@ import re
 import time
 from pathlib import Path
 from typing import Any, Optional
+from urllib.parse import urlsplit
 
 import requests
 
@@ -102,10 +103,7 @@ def resolve_proxy_candidates(
 ) -> list[tuple[str, str]]:
     """这个平台可以走的网络路径，按优先级排好：[(代理地址或 '', 说明), …]。
 
-    **全自动**：不再有“手填了就只用它、不许改道”的模式。用户/老配置里留下的
-    代理地址只会被当成候选项之一，哪条通就走哪条；一条都不通时按最后一条报错。
-
-    顺序：
+    自动模式顺序：
     - 国内站（prefer_direct）：直连 → 系统代理 → 配置里的代理 → common 里的兜底
     - 海外站（e-hentai）：系统代理 → 配置里的代理 → common 兜底 → 直连
 
@@ -113,9 +111,35 @@ def resolve_proxy_candidates(
     重发同一个请求（不消耗重试次数），日志里会写明换成了哪条。
     """
     settings = settings if isinstance(settings, dict) else {}
-    system = detect_system_proxy()
+    override = settings.get("network_mode")
+    mode = override or getattr(common, "network_mode", "auto") or "auto"
+    if mode == "tun":
+        return [("", "系统路由（TUN）")]
+    if mode not in ("auto", "proxy", "prefer_proxy"):
+        raise ValueError("无法识别网络模式，请在设置中重新选择")
     manual = str(settings.get("proxy_url") or "").strip()
     fallback = str(getattr(common, "proxy_url", "") or "").strip() if common else ""
+    if mode in ("proxy", "prefer_proxy"):
+        # 明确跟随全局时不使用旧平台配置中遗留的备用地址。
+        url = (manual if override else "") or fallback
+        label = "指定代理" if url else "系统代理"
+        url = _clean_proxy_url(url or detect_system_proxy())
+        if not url and mode == "proxy":
+            raise ValueError("仅用代理模式未找到代理。请开启系统代理、填写 HTTP/混合端口地址，或选择系统路由（TUN）。")
+        if url:
+            try:
+                parts = urlsplit(url)
+                if (parts.scheme not in ("http", "https") or not parts.hostname
+                        or any(c.isspace() for c in url) or parts.port == 0):
+                    raise ValueError
+            except ValueError:
+                raise ValueError("请填写有效的 HTTP 代理地址，例如 http://127.0.0.1:7890") from None
+            if mode == "proxy":
+                return [(url, label)]
+            return [(url, label), ("", "直连")]
+        return [("", "直连")]
+
+    system = detect_system_proxy()
 
     routes: list[tuple[str, str]] = []
     if prefer_direct:
@@ -228,9 +252,7 @@ class HttpClient:
         self.session.proxies.clear()
         if url:
             self.session.proxies.update({"http": url, "https": url})
-            self.log.info("网络路径：%s %s", label, url)
-        else:
-            self.log.info("网络路径：%s", label)
+        self.log.info("网络路径：%s", label)
 
     def _switch_route(self, exc: BaseException) -> bool:
         """失败就换下一条网络路径（直连↔系统代理），用户不用自己改设置。"""
@@ -239,13 +261,10 @@ class HttpClient:
             return False
         self._route_index = next_index
         self._apply_route(next_index)
-        target = self.active_proxy or "直连"
         self.log.warning(
-            "当前网络路径不可用（%s：%s），自动改用%s%s 重试",
+            "当前网络路径不可用（%s），自动改用%s 重试",
             exc.__class__.__name__,
-            str(exc)[:120],
             self.active_proxy_label,
-            f" {target}" if target else "",
         )
         return True
 

@@ -30,15 +30,12 @@ class BasePublisher(ABC):
         self.log = get_logger(self.key)
         self.output_dir = Path(output_dir) if output_dir else Path(common.output_dir)
         dump_dir = self.output_dir / "debug"
-        # 平台代理：给出**多条**候选路径，失败自动换下一条（见 resolve_proxy_candidates）
-        # - 国内站：直连 → 系统代理 → 备用代理（挂了梯子/TUN 时直连会被劫，自动退到代理）
-        # - e-hentai：系统代理 → 备用代理 → 直连（没开梯子也能直连兜底）
-        # - 用户在平台里手填 proxy_url：只用它（尊重指定，不偷偷改道）
-        # 平台之间互不影响，也不会因为“留空”掉进全局设置里。
-        prefer_direct = self.key not in OVERSEAS_PLATFORMS
-        self.proxy_routes = resolve_proxy_candidates(
-            cfg.settings, common, prefer_direct=prefer_direct
-        )
+        try:
+            self.proxy_routes = resolve_proxy_candidates(
+                cfg.settings, common, prefer_direct=self.key not in OVERSEAS_PLATFORMS
+            )
+        except ValueError as exc:
+            raise PublisherError(str(exc)) from exc
         self.http = HttpClient(
             cookies=cfg.cookies,
             timeout=common.timeout,

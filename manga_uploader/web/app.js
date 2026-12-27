@@ -399,7 +399,62 @@ createApp({
     });
     // staff 页生成面板（前端 canvas 渲染，预览==成品同源）
     const staffPanel = reactive({ open: false, ch: null });
-    const staffRows = ref([]); // [[职位, 名字], …]
+    const staffRows = ref([]); // 职位、署名、空间、B站昵称、头像
+    const staffSearch = reactive({row:null, users:[], message:"", index:0});
+    let searchTimer, searchSeq = 0;
+    function stopStaffSearch() {
+      clearTimeout(searchTimer);
+      searchSeq++;
+      Object.assign(staffSearch, {row:null, users:[], message:"", index:0});
+    }
+    function searchStaff(row) {
+      stopStaffSearch();
+      const text = (row[2] || "").trim();
+      if (!/^[@＠]/.test(text)) return;
+      const keyword = text.slice(1).trim();
+      staffSearch.row = row;
+      staffSearch.message = keyword ? "正在搜索…" : "输入 B 站昵称，选择匹配的账号";
+      if (!keyword) return;
+      const seq = searchSeq;
+      searchTimer = setTimeout(async () => {
+        try {
+          const r = await api("/api/bilibili/staff-search", {
+            method:"POST", json:true, body:JSON.stringify({keyword, config:payload(['bilibili'])}),
+          });
+          if (seq !== searchSeq) return;
+          staffSearch.users = r.users;
+          staffSearch.message = r.users.length ? "" : "没有找到匹配的用户，请换个昵称或填写 UID";
+        } catch (e) {
+          if (seq === searchSeq) staffSearch.message = e.message;
+        }
+      }, 400);
+    }
+    function pickStaff(row, user) {
+      if (!user || row !== staffSearch.row) return;
+      if (!row[1].trim()) row[1] = user.name;
+      row.splice(2, 3, "https://space.bilibili.com/" + user.uid, user.name, user.face);
+      stopStaffSearch();
+      renderStaffPreview();
+    }
+    function staffKey(e, row) {
+      if (e.isComposing || row !== staffSearch.row) return;
+      const n = staffSearch.users.length;
+      if (e.key === "Escape") {
+        stopStaffSearch();
+        row[2] = "";
+      } else if (n && ["ArrowDown", "ArrowUp", "Enter"].includes(e.key)) {
+        e.preventDefault();
+        if (e.key === "Enter") pickStaff(row, staffSearch.users[staffSearch.index]);
+        else {
+          staffSearch.index = (staffSearch.index + (e.key === "ArrowDown" ? 1 : -1) + n) % n;
+          nextTick(() => document.querySelector(".staff-hit.active")?.scrollIntoView({block:"nearest"}));
+        }
+      }
+    }
+    function previewArticle(ch) {
+      return quickTargets.value.bilibili &&
+        (ch.biliMode || config.platforms.bilibili?.settings?.publish_mode || "article") === "article";
+    }
     const staffCanvas = ref(null);
     const staffBusy = ref(false);
     const staffFontStatus = ref(""); // 面板里显示实际选用的字体与来源，排查“变雅黑”用
@@ -1151,7 +1206,7 @@ createApp({
     let savedAccounts = {};
     function accountSnapshot(key) {
       const p = config.platforms[key] || {};
-      return JSON.stringify([p.cookies, p.settings]);
+      return JSON.stringify([p.cookies, p.settings, config.common.network_mode, config.common.proxy_url]);
     }
     const singleKeys = ["tieba", "xiaoheihe", "bilibili"];
     function rememberAccounts() {
@@ -1163,7 +1218,7 @@ createApp({
     function applyConfigPayload(cfg) {
       const c = cfg || {};
       Object.keys(config.common).forEach((k) => delete config.common[k]);
-      Object.assign(config.common, c.common || {});
+      Object.assign(config.common, {network_mode:"auto"}, c.common || {});
       const incoming = (c.platforms && typeof c.platforms === "object") ? c.platforms : {};
       // 平台清单以“所有已知平台 ∪ 载荷里的平台”为准：预设里没有的平台显示成空，
       // 而不是继续显示上一套的值。settings 的缺失字段用上次加载到的默认值兜底，
@@ -1184,6 +1239,9 @@ createApp({
               cookies: {},
               settings: Object.assign({}, defaults.settings || {}),
             };
+        const settings = config.platforms[k].settings;
+        settings.network_mode = src?.settings?.network_mode || "";
+        settings.proxy_url = src?.settings?.proxy_url || "";
       });
       rememberAccounts();
     }
@@ -1610,8 +1668,8 @@ createApp({
       }
       if (!names.length) return;
       if (savedAccounts[key]) {
-        const [cookiesBefore, settingsBefore] = JSON.parse(savedAccounts[key]);
-        savedAccounts[key] = JSON.stringify([{...cookiesBefore, ...cookies}, settingsBefore]);
+        const [cookiesBefore, ...priorSettings] = JSON.parse(savedAccounts[key]);
+        savedAccounts[key] = JSON.stringify([{...cookiesBefore, ...cookies}, ...priorSettings]);
       }
       pendingFix.delete(key);
       runCheck([key], false);
@@ -1722,13 +1780,15 @@ createApp({
 
     // ---------------- 代理 ----------------
 
-    // 代理全自动：这里只负责把「检测到的系统代理」显示出来，用户不用填
+    const networkModes = {
+      auto: "自动 · 国内优先直连，E站优先代理",
+      proxy: "仅用代理 · 不回退直连",
+      prefer_proxy: "优先代理 · 允许回退直连",
+      tun: "系统路由 · 交给虚拟网卡（TUN）",
+    };
+    const usesProxy = mode => ["proxy", "prefer_proxy"].includes(mode);
     const systemProxyUrl = ref("");
-    const autoProxyText = computed(() => (
-      systemProxyUrl.value
-        ? "自动：直连 ↔ 系统代理（" + systemProxyUrl.value + "）"
-        : "自动：直连（本机没检测到系统代理）"
-    ));
+    const autoProxyText = computed(() => systemProxyUrl.value || "未检测到系统代理");
 
     async function loadSystemProxy() {
       try {
@@ -1739,12 +1799,17 @@ createApp({
       }
     }
 
-    // 查这个平台实际的出口 IP（走它自己的代理设置），用来确认节点地区
+    // 出口检测仅发送网络模式和地址，不带平台 Cookie。
+    function networkConfig(key) {
+      const route = obj => ({network_mode:obj.network_mode, proxy_url:obj.proxy_url});
+      return {common:route(config.common), platforms:{[key]:{settings:route(config.platforms[key].settings)}}};
+    }
     async function checkExitIp(card) {
       const key = card && card.key ? card.key : "ehentai";
       busy.value = true;
       try {
-        const r = await api("/api/ip?platform=" + encodeURIComponent(key));
+        const r = await api("/api/ip", {method:"POST", json:true,
+          body:JSON.stringify({platform:key, config:networkConfig(key)})});
         if (!r.ok) throw new Error(r.error || "检测失败");
         const where = r.country ? (r.note || r.country) : "未知地区";
         const via = r.proxy ? `（${r.proxy}）` : "（直连）";
@@ -1762,12 +1827,12 @@ createApp({
       }
     }
 
-    // 代理全自动：不再往配置里写地址（老入口保留为“只查看/刷新系统代理”）
+    // 读取系统代理，不修改发布模式。
     async function detectProxy() {
       await loadSystemProxy();
       toastMsg(systemProxyUrl.value
-        ? "本机系统代理：" + systemProxyUrl.value + "（程序会自动选用）"
-        : "本机没检测到系统代理，走直连");
+        ? "本机系统代理：" + systemProxyUrl.value + ""
+        : "本机没检测到系统代理");
     }
 
     // ---------------- e-hentai 上传表单字段 ----------------
@@ -2908,7 +2973,7 @@ createApp({
           applyStaffAdjust(r.layout); // 章节里存过的职位条目位置/大小
         } catch (e) { /* 读取失败时保持空白名单 */ }
         // 不再自动塞“常用职位模版”：默认空白，需要时点「填入常用职位」
-        staffRows.value = (saved || []).map((row) => [row[0] || "", row[1] || ""]);
+        staffRows.value = (saved || []).map(row => [row[0], row[1], row[2] || "", row[3] || "", row[4] || ""]);
         await renderStaffPreview();
       } catch (e) {
         toastMsg("staff 面板打开失败：" + e.message);
@@ -2942,7 +3007,9 @@ createApp({
     async function fillStaffTemplate() {
       try {
         const layout = await loadStaffLayout();
-        staffRows.value = (layout.default_rows || []).map((row) => [row[0] || "", row[1] || ""]);
+        if (staffRows.value.some(row => row[1] || row[2]) &&
+            !window.confirm("填入模板会替换当前姓名和空间链接，继续吗？")) return;
+        staffRows.value = (layout.default_rows || []).map((row) => [row[0] || "", row[1] || "", ""]);
         renderStaffPreview();
       } catch (e) {
         toastMsg("读取职位模版失败：" + e.message);
@@ -2950,6 +3017,7 @@ createApp({
     }
 
     function closeStaff() {
+      stopStaffSearch();
       staffPanel.open = false;
       staffPanel.ch = null;
       staffDragEnd();
@@ -2965,6 +3033,7 @@ createApp({
           body: JSON.stringify({ dir: comicDir.value.trim(), chapter: ch.key,
             rows: staffRows.value, bg: staffBgIndex.value, layout: staffAdjustPayload() }),
         });
+        ch.credits = r.credits || [];
         toastMsg(`已保存名单（${r.rows} 行）`);
       } catch (e) {
         toastMsg("保存名单失败：" + e.message);
@@ -3169,7 +3238,8 @@ createApp({
       pageMenu, openPageMenu, closePageMenu,
       menuReplace, menuDelete, menuMoveToFront, menuMoveToLast, menuMoveUp, menuMoveDown, menuMoveToN,
       startRenameNumeric,
-      staffPanel, staffRows, staffCanvas, staffBusy, staffExportOpen,
+      staffPanel, staffRows, staffCanvas, staffBusy, staffExportOpen, previewArticle,
+      staffSearch, stopStaffSearch, searchStaff, pickStaff, staffKey,
       staffBgPage, staffBgStep, onStaffBgChange, staffFontStatus,
       staffAdjust, setStaffScale, setStaffOffset, resetStaffAdjust,
       staffDragStart, staffDragMove, staffDragEnd,
@@ -3195,7 +3265,7 @@ createApp({
       platShort, platStatus, connected, extrasOf, extraLabel, staleAccountsText,
       saveConfig, openSingle, openAccount, toggleExpand, openLogin,
       checkOne, checkAll, pasteCookie, qrLogin, detectProxy, checkExitIp,
-      systemProxyUrl, autoProxyText, loadSystemProxy,
+      systemProxyUrl, autoProxyText, loadSystemProxy, networkModes, usesProxy,
       browserLogin, browserLoginStop, autoBrowserLogin, setAutoBrowserLogin,
       biliListsOpen, pickBiliList, clearBiliList, createBiliList,
       fieldMapOpen, onSourceChange, pickDir, pickZip, loadComic, onDrop,
