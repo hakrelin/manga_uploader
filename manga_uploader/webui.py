@@ -766,6 +766,7 @@ def upsert_staff_page(comic_dir: str | Path, chapter_key: str, data: bytes) -> i
     current = [p.name for p in chapter.pages]
     # 读取本工具上次生成的 staff 文件名（manga.json 章节条目 staff.file）
     prev_tool_file = None
+    background = None
     meta_file = find_meta_file(Path(comic_dir))
     meta_data = read_meta(meta_file) if meta_file else {}
     for entry in meta_data.get("chapters") or []:
@@ -776,6 +777,9 @@ def upsert_staff_page(comic_dir: str | Path, chapter_key: str, data: bytes) -> i
         staff_rec = entry.get("staff")
         if isinstance(staff_rec, dict):
             prev_tool_file = str(staff_rec.get("file") or "").strip() or None
+            bg = staff_rec.get("bg")
+            if type(bg) is int and 0 <= bg < len(current):
+                background = current[bg]
 
     stale: set[str] = set()
     for name in current:
@@ -809,6 +813,8 @@ def upsert_staff_page(comic_dir: str | Path, chapter_key: str, data: bytes) -> i
         entry = _chapter_entry(meta_data, str(chapter_key or "root"))
         staff_rec = entry.get("staff") if isinstance(entry.get("staff"), dict) else {}
         staff_rec["file"] = name
+        if background:
+            staff_rec["bg"] = current.index(background) if background in current else 0
         entry["staff"] = staff_rec
         _dump_meta(meta_file or (Path(comic_dir) / "manga.json"), meta_data)
     except Exception:  # pragma: no cover - 标记写失败不阻塞落页

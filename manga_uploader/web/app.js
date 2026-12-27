@@ -485,7 +485,8 @@ createApp({
     let staffBaseImg = null; // 固定半透明底图
     const staffFonts = {}; // 已加载的 webfont
     const staffBgCache = {}; // 章节背景页 Image 缓存
-    let staffReady = false; // 预览至少成功渲染过一次才允许生成
+    let staffReady = false;
+    let staffRenderId = 0;
 
     const logLines = ref([]);
     const publishIssues = ref([]);
@@ -2205,7 +2206,7 @@ createApp({
 
     function pageUrl(ch, pgName, index, maxPx = 720) {
       // 页图 URL 按文件名走（服务端 name 参数）：排序=同一文件换位置，URL 不变
-      // 缓存秒中；插入/替换/重命名产生新文件名 → 天然新 URL，不存在“吃旧图”。
+      // 同名覆盖（例如重新生成 Staff 页）时原图和缩略图都要刷新。
       // 本地待发布的新图（blob）直接用对象 URL，预览即上传内容；
       // 纯重命名（blob 为空但有 orig 磁盘文件）在落盘前按磁盘原名取图，
       // 否则新名 404，预览破图。
@@ -2217,7 +2218,9 @@ createApp({
       if (m && m.orig && m.orig !== pgName) pgName = m.orig;
       const q = "/api/page?dir=" + encodeURIComponent(comicDir.value.trim()) +
         "&chapter=" + encodeURIComponent(ch.key) + "&max=" + (Number(maxPx) || 0) + "&";
-      if (pgName) return q + "name=" + encodeURIComponent(pgName);
+      const version = ch.pageVersions?.[pgName];
+      if (pgName) return q + "name=" + encodeURIComponent(pgName) +
+        (version ? "&v=" + encodeURIComponent(version) : "");
       return q + "index=" + index;
     }
 
@@ -2798,7 +2801,6 @@ createApp({
     function drawStaff(canvas, layout, bgImg, baseImg, rowsFamily) {
       const ctx = canvas.getContext("2d");
       const W = bgImg.naturalWidth, H = bgImg.naturalHeight;
-      staffReady = W > 0;
       canvas.width = W;
       canvas.height = H;
       ctx.clearRect(0, 0, W, H);
@@ -2941,6 +2943,8 @@ createApp({
     }
 
     async function renderStaffPreview() {
+      const id = ++staffRenderId;
+      staffReady = false;
       if (!staffPanel.open) return;
       const canvas = staffCanvas.value;
       const ch = staffPanel.ch;
@@ -2951,13 +2955,18 @@ createApp({
         staffFontStatus.value = `字体：${rowsFamily}（${staffFontSourceTag(layout.rows)}）`;
         const base = await loadStaffBase();
         const bg = await loadStaffBg(ch);
+        if (id !== staffRenderId || ch !== staffPanel.ch || canvas !== staffCanvas.value) return;
         drawStaff(canvas, layout, bg, base, rowsFamily);
+        staffReady = canvas.width > 0 && canvas.height > 0;
+        return staffReady;
       } catch (e) {
-        toastMsg("staff 预览失败：" + e.message);
+        if (id === staffRenderId) toastMsg("staff 预览失败：" + e.message);
       }
     }
 
     async function openStaff(ch) {
+      staffReady = false;
+      staffBusy.value = true;
       staffPanel.ch = ch;
       staffPanel.open = true;
       applyStaffAdjust(null); // 先归零：上一章的调整不能串到本章
@@ -2977,6 +2986,8 @@ createApp({
         await renderStaffPreview();
       } catch (e) {
         toastMsg("staff 面板打开失败：" + e.message);
+      } finally {
+        staffBusy.value = false;
       }
     }
 
@@ -3017,6 +3028,11 @@ createApp({
     }
 
     function closeStaff() {
+      if (staffBusy.value) return;
+      ++staffRenderId;
+      staffReady = false;
+      cancelAnimationFrame(staffRenderRaf);
+      staffRenderRaf = 0;
       stopStaffSearch();
       staffPanel.open = false;
       staffPanel.ch = null;
@@ -3045,24 +3061,26 @@ createApp({
     async function renderStaffPage() {
       const canvas = staffCanvas.value;
       const ch = staffPanel.ch;
-      if (!canvas || !ch) return;
-      if (!staffReady) { toastMsg("预览还没渲染好，先等背景图加载"); return; }
+      if (!canvas || !ch || staffBusy.value) return;
       staffBusy.value = true;
       try {
+        staffDragEnd();
+        cancelAnimationFrame(staffRenderRaf);
+        staffRenderRaf = 0;
+        if (!await renderStaffPreview()) return;
         // 无待发布改动时把本地页序一并带给后端（staff 页插回位置才符合所见）；
         // 有改动（含删除/移动）时磁盘页名与本地对不上，跳过页序校验，
         // 让后端按当前磁盘页序插 staff，避免“删了模板页再生成”报页数不一致。
         const clean = !ch._dirty && !Object.keys(ch._pageMeta || {}).length;
         const body = { dir: comicDir.value.trim(), chapter: ch.key,
           rows: staffRows.value, bg: staffBgIndex.value, layout: staffAdjustPayload() };
-        if (clean) body.pages = ch.pages;
-        await api("/api/staff", { // 名单+背景页随生成一并落盘
-          method: "POST", json: true, body: JSON.stringify(body),
-        });
+        const bgName = ch.pages[body.bg];
+        const saved = JSON.stringify(body);
         const blob = await new Promise((resolve, reject) =>
           canvas.toBlob((b) => (b ? resolve(b) : reject(new Error("导出失败"))), "image/png"));
+        await api("/api/staff", { method: "POST", json: true, body: saved });
         const fd = new FormData();
-        fd.append("dir", comicDir.value.trim());
+        fd.append("dir", body.dir);
         fd.append("chapter", ch.key);
         // 无待发布改动时把本地页序带给后端：staff 页插回与所见一致的位置。
         // 有 blob/重命名等改动时磁盘集合与前端不一致，后端会拒绝页序校验，
@@ -3072,6 +3090,12 @@ createApp({
         const r = await api("/api/staff/render", { method: "POST", body: fd });
         toastMsg(`已生成 staff 页（第 2 页，共 ${r.pages} 页）`);
         await loadComic();
+        const updated = previewChapters.value.find(c => c.key === ch.key);
+        if (updated && updated !== ch) {
+          staffPanel.ch = updated;
+          staffBgIndex.value = Math.max(0, updated.pages.indexOf(bgName));
+          await renderStaffPreview();
+        }
       } catch (e) {
         toastMsg("staff 生成失败：" + e.message);
       } finally {

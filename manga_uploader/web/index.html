@@ -1218,9 +1218,9 @@ try {
     <div class="staff-box">
       <div class="staff-head">
         <span>📄 制作 Staff 页 · {{ staffPanel.ch ? (staffPanel.ch.title || staffPanel.ch.key) : "" }}</span>
-        <button class="staff-close" title="关闭" @click="closeStaff">✕</button>
+        <button class="staff-close" title="关闭" :disabled="staffBusy" @click="closeStaff">✕</button>
       </div>
-      <div class="staff-body">
+      <div class="staff-body" :inert="staffBusy || undefined">
         <div class="staff-preview">
           <canvas ref="staffCanvas" class="staff-canvas"
                   title="按住拖动可移动职位条目（也可用右侧滑块精调）"

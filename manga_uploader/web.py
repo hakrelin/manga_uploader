@@ -2741,6 +2741,18 @@ def _materialize_edits(
             write_page_order(comic_dir, str(chapter_key), [p.name for p in final])
 
 
+def _page_versions(pages) -> dict[str, str]:
+    """同名替换时更新预览 URL，单纯调整页序可继续复用缓存。"""
+    versions = {}
+    for path in pages:
+        try:
+            stat = path.stat()
+        except OSError:
+            continue
+        versions[path.name] = f"{stat.st_mtime_ns:x}-{stat.st_size:x}-{stat.st_ino:x}"
+    return versions
+
+
 def _preview_struct(preview) -> list[dict[str, Any]]:
     """把全文预览结果转成前端通用的发布示意图结构(不解析平台专属内容)。"""
     out: list[dict[str, Any]] = []
@@ -2757,6 +2769,7 @@ def _preview_struct(preview) -> list[dict[str, Any]]:
                 "biliTitle": composer.platform_title(chapter, "bilibili"),
                 "biliBody": composer.platform_body(chapter, "bilibili"),
                 "pages": [p.name for p in chapter.pages],
+                "pageVersions": _page_versions(chapter.pages),
                 "platforms": [
                     {"key": name, "lines": [str(line) for line in lines]}
                     for name, lines in rows

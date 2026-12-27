@@ -42,6 +42,7 @@ from urllib.parse import quote
 from ..models import Chapter, CheckResult, PublishResult
 from .. import composer
 from ..staff_credits import article_credits
+from .bilibili_opus import build_opus, card_ids
 from ..util import chunk_list
 from .base import BasePublisher, CaptchaRequiredError, PublisherError
 
@@ -93,6 +94,7 @@ DYNAMIC_UPLOAD_IMAGE_URL = "https://api.bilibili.com/x/dynamic/feed/draw/upload_
 CREATE_DYN_URL = "https://api.bilibili.com/x/dynamic/feed/create/dyn"
 
 # 专栏文章
+OPUS_API = "https://api.bilibili.com/x/dynamic/feed"
 ARTICLE_UPCOVER_URL = "https://api.bilibili.com/x/article/creative/article/upcover"
 ARTICLE_DRAFT_URL = "https://api.bilibili.com/x/article/creative/draft/addupdate"
 ARTICLE_SUBMIT_URL = "https://api.bilibili.com/x/article/creative/article/submit"
@@ -487,14 +489,16 @@ class BilibiliPublisher(BasePublisher):
             reprint = int(self._setting(chapter, "reprint", 0) or 0)
             tid = int(self._setting(chapter, "tid", 4) or 4)
             category = int(self._setting(chapter, "category", 0) or 0)
-            lines.append(
-                f"提交参数：tid={tid}（封面模板） category={category} "
-                f"original={original} reprint={reprint}"
-            )
+            credits = article_credits(chapter.raw)
+            use_cards = any(row[3] for row in credits)
+            target = (f"新版图文 · 草稿核对用户卡片 category={category or 15}" if use_cards
+                      else f"tid={tid}（封面模板） category={category}")
+            lines.append(f"提交参数：{target} original={original} reprint={reprint}")
             tags = self._article_tags(chapter)
-            lines.append(
-                "标签：" + ("、".join(tags) if tags else "（无，可在“各平台发布内容”里填）")
-            )
+            if use_cards and tags:
+                lines.append("注意：新版图文不提交旧专栏标签：" + "、".join(tags))
+            elif not use_cards:
+                lines.append("标签：" + ("、".join(tags) if tags else "（无，可在“各平台发布内容”里填）"))
             lines.append(f"文集：{self._list_text(chapter)}")
             pages = len(chapter.pages)
             posts = max(1, -(-pages // self.article_max_pages))
@@ -504,14 +508,16 @@ class BilibiliPublisher(BasePublisher):
                 )
             body = self._body_text(chapter)
             if body:
-                lines.append("正文文本（会转成 <p>…</p>）：")
+                lines.append("正文文本：")
                 for part in body.splitlines() or [body]:
                     lines.append("  " + part)
-            elif not article_credits(chapter.raw):
+            elif not credits:
                 lines.append("（无简介文本，正文只有插图）")
-            for role, name, url, account, _ in article_credits(chapter.raw):
-                lines.append((role + "：" if role else "") + name +
-                             (" @" + account if account else "") + (" " + url if url else ""))
+            for role, name, url, account, _ in credits:
+                alias = name + " " if account and name != account else ""
+                target = f"【用户卡片 · {account}】" if account else name
+                lines.append((role + "：" if role else "") + alias +
+                             target + (" " + url if url else ""))
             # 预览只列索引与原文件信息，不真实跑图片压缩（发布时才处理，慢且改图）
             pages = chapter.pages
             lines.append(
@@ -697,15 +703,12 @@ class BilibiliPublisher(BasePublisher):
         credits = article_credits(chapter.raw)
         if parts and credits:
             parts.append("<hr/>")
-        for role, name, url, account, face in credits:
+        for role, name, url, account, _ in credits:
+            if account:
+                raise PublisherError("用户卡片需要新版图文接口，已阻止降级为普通链接")
             prefix = html.escape(role) + "：" if role else ""
             label = html.escape(name)
-            if url and account:
-                uid = url.rsplit("/", 1)[-1]
-                avatar = f'<img src="{face}" width="20" height="20" alt=""/>' if face else ""
-                label += (f' <a href="{url}" data-link-type="44" data-biz-id="{uid}">'
-                          f'{avatar}{html.escape(account)}</a>')
-            elif url:
+            if url:
                 label = f'<a href="{url}">{label}</a>'
             parts.append(f"<p>{prefix}{label}</p>")
         if not parts:
@@ -793,6 +796,65 @@ class BilibiliPublisher(BasePublisher):
         if code in RISK_CONTROL_CODES:
             raise BilibiliRiskControlError(text, code=code, aid=aid)
         raise PublisherError(text)
+
+    def _opus_request(self, path, body=None, aid=""):
+        headers = self._api_headers(MEMBER_ORIGIN + "/york/read-editor")
+        url = OPUS_API + path
+        if body is None:
+            resp = self.http.get(url, params={"article_id": aid}, headers=headers)
+        else:
+            params = {"csrf": self.csrf}
+            if aid:
+                params["gaia_source"] = "main_web"
+            resp = self.http.post(url, params=params, json=body, headers=headers,
+                                  allow_redirects=False, retry=False)
+        try:
+            payload = resp.json()
+        except ValueError:
+            payload = None
+        if not isinstance(payload, dict) or "code" not in payload:
+            raise PublisherError("提交结果待核实，B站图文接口响应异常")
+        if payload["code"] != 0:
+            self._raise_api_error("图文名片", payload, aid)
+        info = payload.get("data")
+        return info if isinstance(info, dict) else {}
+
+    def _draft_opus(self, data, opus, body):
+        arg = {"type": 4, "template_id": 1, "category_id": int(data["category"]) or 15,
+               "title": data["title"], "private_pub": 2, "reprint": int(data["reprint"]),
+               "original": int(data["original"]), "list_id": int(data["list_id"]),
+               "image_urls": [data["image_urls"]], "summary": body[:250], "opus": opus}
+        info = self._opus_request("/article/draft/add", {"arg": arg})
+        aid = str(info.get("article_id") or "")
+        if not aid.isdecimal() or int(aid) == 0:
+            raise PublisherError("提交结果待核实，B站图文草稿缺少 article_id")
+        return aid
+
+    def _submit_opus(self, aid, data, opus):
+        info = self._opus_request("/article/draft/view", aid=aid)
+        try:
+            draft = info["draft"]
+            expected = card_ids(opus)
+            verified = (expected and str(draft["article_id"]) == aid
+                        and card_ids(draft["opus"]) == expected)
+        except (KeyError, TypeError, AttributeError):
+            verified = False
+        if not verified:
+            raise PublisherError("B站草稿未能核实全部 Staff 用户卡片，已停止发布，请在创作中心检查草稿")
+        article = {"category_id": int(data["category"]) or 15, "list_id": int(data["list_id"]),
+                   "originality": int(data["original"]), "reproduced": int(data["reprint"]),
+                   "cover": [{"url": data["image_urls"]}]}
+        mid = self.cfg.cookies.get("DedeUserID") or "0"
+        req = {"upload_id": f"{mid}_{int(time.time())}_{random.randrange(10000)}",
+               "opus": {**opus, "article": article}, "scene": 12,
+               "meta": {"app_meta": {"from": "create.creative.h5", "mobi_app": "web"}},
+               "option": {"private_pub": 2, "close_comment": 0, "up_choose_comment": 0}}
+        info = self._opus_request("/create/opus", {"raw_content": "", "draft_id_str": aid,
+                                                   "opus_req": req}, aid)
+        dyn_id = str(info.get("dyn_id_str") or info.get("dyn_id") or "")
+        if not dyn_id.isdecimal() or int(dyn_id) == 0:
+            raise PublisherError("提交结果待核实，B站未返回图文 ID，请先检查投稿管理，勿重复提交")
+        return f"https://www.bilibili.com/opus/{dyn_id}"
 
     def _draft_article(self, data: dict) -> str:
         resp = self.http.post(
@@ -935,10 +997,14 @@ class BilibiliPublisher(BasePublisher):
                         if wait:
                             time.sleep(wait)
 
-                    content = self._article_content(chapter, urls)
+                    credits = article_credits(chapter.raw)
+                    use_cards = any(row[3] for row in credits)
+                    content = "" if use_cards else self._article_content(chapter, urls)
                     data = self._article_post_data(
                         chapter, content, cover_url=cover_url or urls[0]
                     )
+                    if use_cards and data.pop("tags", None):
+                        self.log.warning("新版图文用户卡片模式不提交旧专栏标签")
                     self.log.info(
                         "专栏参数：标签=%s 文集=%s",
                         data.get("tags") or "（无）",
@@ -947,18 +1013,19 @@ class BilibiliPublisher(BasePublisher):
                     self.log.info(
                         "保存专栏草稿 %d/%d：%s", index, len(groups), data["title"]
                     )
-                    before_submit()
-                    aid = self._draft_article(data)
-                    self.log.info("正式发布专栏 %d/%d（aid=%s）", index, len(groups), aid)
-                    final_id = self._submit_article(aid, data)
-                    url = f"https://www.bilibili.com/read/cv{final_id}"
+                    if use_cards:
+                        body = self._body_text(chapter)
+                        opus = build_opus(data, body, credits, group, urls)
+                        before_submit()
+                        aid = self._draft_opus(data, opus, body)
+                        url = self._submit_opus(aid, data, opus)
+                    else:
+                        before_submit()
+                        aid = self._draft_article(data)
+                        final_id = self._submit_article(aid, data)
+                        url = f"https://www.bilibili.com/read/cv{final_id}"
                     published.append(url)
-                    self.log.info(
-                        "专栏发布成功：草稿 aid=%s → 文章 cv%s，%s",
-                        aid,
-                        final_id,
-                        url,
-                    )
+                    self.log.info("专栏发布成功：草稿 aid=%s → %s", aid, url)
                     self.progress(
                         "article",
                         index,

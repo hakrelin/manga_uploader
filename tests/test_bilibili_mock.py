@@ -44,7 +44,19 @@ class _Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         self.__class__.gets.append(self.path)
-        if self.path.startswith("/nav"):
+        if self.path.startswith("/article/draft/view?article_id=101"):
+            draft = {"article_id": 101, "opus": self.opus}
+            if self.mode == "plain":
+                draft["opus"] = {"content": {"paragraphs": []}}
+            elif self.mode == "wrong":
+                import copy
+                draft = copy.deepcopy(draft)
+                for para in draft["opus"]["content"]["paragraphs"]:
+                    for node in para.get("text", {}).get("nodes", []):
+                        if "link" in node:
+                            node["link"]["biz_id"] = "456"
+            self._send_json({"code": 0, "data": {"draft": draft}})
+        elif self.path.startswith("/nav"):
             self._send_json(
                 {"code": 0, "message": "0", "data": {"isLogin": True, "uname": "测试", "mid": 1}}
             )
@@ -73,7 +85,12 @@ class _Handler(BaseHTTPRequestHandler):
         self.__class__.requests_log.append(
             {"path": self.path, "body": body, "headers": dict(self.headers)}
         )
-        if self.path.startswith("/upload-dyn"):
+        if self.path.startswith("/article/draft/add"):
+            self.__class__.opus = json.loads(body)["arg"]["opus"]
+            self._send_json({"code": 0, "data": {"article_id": 101}})
+        elif self.path.startswith("/create/opus"):
+            self._send_json({"code": 0, "data": {} if self.mode == "unknown" else {"dyn_id_str": "999"}})
+        elif self.path.startswith("/upload-dyn"):
             self._send_json(
                 {
                     "code": 0,
@@ -352,11 +369,46 @@ class TestBilibiliPublisherMock(unittest.TestCase):
             self.assertEqual(users[1]["face"], "")
         chapter = _make_chapter(Path(self.tmp.name))
         chapter.raw["staff"] = {"rows": [["修图", "署名", "123", "User & Co", face]]}
-        content = self._publisher()._article_content(chapter, [])
-        self.assertIn('修图：署名 <a href="https://space.bilibili.com/123"', content)
-        self.assertIn('data-link-type="44" data-biz-id="123"', content)
-        self.assertIn('src="' + face + '"', content)
-        self.assertIn("User &amp; Co</a>", content)
+        from manga_uploader.publishers.bilibili_opus import build_opus
+        from manga_uploader.staff_credits import article_credits
+        opus = build_opus({"title": "test"}, "", article_credits(chapter.raw), [], [])
+        nodes = opus["content"]["paragraphs"][0]["text"]["nodes"]
+        self.assertEqual(nodes[0]["word"]["words"], "修图：署名 ")
+        self.assertEqual(nodes[1]["link"]["show_text"], "User & Co的空间")
+        self.assertNotIn(face, json.dumps(opus))
+
+    def test_staff_native_card_round_trip(self):
+        chapter = _make_chapter(Path(self.tmp.name))
+        chapter.raw["staff"] = {"rows": [["校对", "非非", "123", "非非", ""]]}
+        for mode in ("ok", "plain", "wrong", "unknown"):
+            with self.subTest(mode=mode), mock.patch.object(bili_mod, "OPUS_API", f"http://127.0.0.1:{self.port}"):
+                _Handler.requests_log = []
+                _Handler.mode = mode
+                publisher = self._publisher({"publish_mode": "article"})
+                result = publisher.publish(chapter)
+                self.assertFalse(self._last_posts("/submit"))
+                self.assertFalse(self._last_posts("/draft"))
+                posts = [r for r in _Handler.requests_log if r["path"].startswith("/create/opus")]
+                if mode in ("plain", "wrong"):
+                    self.assertFalse(posts)
+                    self.assertIn("未能核实", result.message)
+                    self.assertTrue(result.details["drafts"])
+                    continue
+                self.assertEqual(len(posts), 1)
+                payload = json.loads(posts[0]["body"])
+                self.assertEqual(payload["draft_id_str"], "101")
+                paras = payload["opus_req"]["opus"]["content"]["paragraphs"]
+                self.assertEqual(paras, _Handler.opus["content"]["paragraphs"])
+                self.assertEqual(sum(p["para_type"] == 2 for p in paras), len(chapter.pages))
+                nodes = [p["text"]["nodes"] for p in paras if p["para_type"] == 1][-1]
+                self.assertEqual(nodes[0]["word"]["words"], "校对：")
+                self.assertEqual(nodes[1]["node_type"], 4)
+                self.assertEqual(nodes[1]["link"]["link_type"], 44)
+                self.assertEqual(nodes[1]["link"]["biz_id"], "123")
+                if mode == "unknown":
+                    self.assertIn("待核实", result.message)
+                else:
+                    self.assertEqual(result.url, "https://www.bilibili.com/opus/999")
 
     def test_staff_invalid_manual_link_is_plain_text(self):
         chapter = _make_chapter(Path(self.tmp.name))

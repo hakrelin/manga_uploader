@@ -65,6 +65,30 @@ class TestUpsertStaffPage(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
+    def test_replace_refreshes_only_staff_and_keeps_background_and_alias(self):
+        from manga_uploader.web import _preview_struct
+
+        def versions():
+            chapter = load_chapters(self.root, strict=False)[0]
+            return _preview_struct([(chapter, [])])[0]["pageVersions"]
+
+        _make_comic(self.root, ["1.jpg", "2.jpg"])
+        write_staff_rows(self.root, "root", [["test", "非非"]], bg=1)
+        upsert_staff_page(self.root, "root", _png_bytes())
+        before = versions()
+        self.assertEqual(read_staff_rows(self.root, "root")["bg"], 2)
+        rows = [["test", "Nonothird", "https://space.bilibili.com/123", "非非", ""]]
+        write_staff_rows(self.root, "root", rows, bg=2)
+        replacement = io.BytesIO()
+        Image.new("RGB", (12, 12), "white").save(replacement, format="PNG")
+        upsert_staff_page(self.root, "root", replacement.getvalue())
+        after = versions()
+        self.assertEqual([k for k in after if before[k] != after[k]], ["1staff.png"])
+        self.assertEqual((self.root / "1staff.png").read_bytes(), replacement.getvalue())
+        saved = read_staff_rows(self.root, "root")
+        self.assertEqual(saved["rows"], rows)
+        self.assertEqual(_pages(self.root)[saved["bg"]], "2.jpg")
+
     def test_first_generation_slots_after_cover(self):
         _make_comic(self.root, ["001.jpg", "002.jpg", "003.jpg"])
         count = upsert_staff_page(self.root, "root", _png_bytes())
